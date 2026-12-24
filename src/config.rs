@@ -140,6 +140,40 @@ impl WindowPosition {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MoveToTopMode {
+    Off,
+    Unpinned,
+    All,
+}
+
+impl MoveToTopMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Unpinned => "unpinned",
+            Self::All => "all",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::Unpinned,
+            Self::Unpinned => Self::All,
+            Self::All => Self::Off,
+        }
+    }
+
+    pub fn should_promote(self, pinned: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Unpinned => !pinned,
+            Self::All => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -163,6 +197,7 @@ pub struct Config {
     pub disable_win_clipboard: bool,
     pub history_limit: usize,
     pub retention_days: u32,
+    pub move_to_top_on_use: MoveToTopMode,
     pub ignore_passwords: bool,
     pub excluded_apps: Vec<String>,
     pub recent_emoji: Vec<String>,
@@ -189,6 +224,7 @@ impl Default for Config {
             disable_win_clipboard: false,
             history_limit: 500,
             retention_days: 30,
+            move_to_top_on_use: MoveToTopMode::Off,
             ignore_passwords: true,
             excluded_apps: vec![
                 "KeePassXC.exe".to_string(),
@@ -358,6 +394,9 @@ impl Config {
                             if !db_exists && !table.contains_key("lang") {
                                 cfg.lang = detect_lang();
                             }
+                            if !db_exists && !table.contains_key("move_to_top_on_use") {
+                                cfg.move_to_top_on_use = MoveToTopMode::Unpinned;
+                            }
                             // Hydrate minimal Inno Setup bootstrap config to full schema on disk
                             let _ = cfg.save_to(path);
                         }
@@ -387,6 +426,7 @@ impl Config {
                 }
                 let cfg = Self {
                     lang: detect_lang(),
+                    move_to_top_on_use: MoveToTopMode::Unpinned,
                     ..Self::default()
                 };
                 let _ = cfg.save_to(path);
@@ -783,5 +823,135 @@ mod tests {
         assert_eq!(Language::from_locale_tag("qzz-ZZ"), Language::EN);
         let detected = detect_system_language();
         assert!(Language::all().any(|lang| lang == detected));
+    }
+
+    #[test]
+    fn move_to_top_mode_helpers_and_serde() {
+        assert_eq!(MoveToTopMode::Off.as_str(), "off");
+        assert_eq!(MoveToTopMode::Unpinned.as_str(), "unpinned");
+        assert_eq!(MoveToTopMode::All.as_str(), "all");
+
+        assert_eq!(MoveToTopMode::Off.cycle(), MoveToTopMode::Unpinned);
+        assert_eq!(MoveToTopMode::Unpinned.cycle(), MoveToTopMode::All);
+        assert_eq!(MoveToTopMode::All.cycle(), MoveToTopMode::Off);
+
+        assert!(!MoveToTopMode::Off.should_promote(false));
+        assert!(!MoveToTopMode::Off.should_promote(true));
+        assert!(MoveToTopMode::Unpinned.should_promote(false));
+        assert!(!MoveToTopMode::Unpinned.should_promote(true));
+        assert!(MoveToTopMode::All.should_promote(false));
+        assert!(MoveToTopMode::All.should_promote(true));
+
+        for (mode, expected) in [
+            (MoveToTopMode::Off, "move_to_top_on_use = \"off\""),
+            (MoveToTopMode::Unpinned, "move_to_top_on_use = \"unpinned\""),
+            (MoveToTopMode::All, "move_to_top_on_use = \"all\""),
+        ] {
+            let cfg = Config {
+                move_to_top_on_use: mode,
+                ..Config::default()
+            };
+            let serialized = toml::to_string(&cfg).unwrap();
+            assert!(serialized.contains(expected), "{serialized}");
+            let deserialized: Config = toml::from_str(&serialized).unwrap();
+            assert_eq!(deserialized.move_to_top_on_use, mode);
+        }
+    }
+
+    #[test]
+    fn move_to_top_defaults_across_startup_paths() {
+        // 1. Fresh install (no config.toml, no history.db) -> Unpinned and persisted
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let db_path = dir.path().join("history.db");
+
+            let fresh = Config::load_checked_from_with_detector(&cfg_path, Some(&db_path), || {
+                Language::EN
+            });
+            assert!(!fresh.corrupted);
+            assert_eq!(fresh.config.move_to_top_on_use, MoveToTopMode::Unpinned);
+            let persisted = fs::read_to_string(&cfg_path).unwrap();
+            assert!(persisted.contains("move_to_top_on_use = \"unpinned\""));
+
+            let reloaded = Config::load_checked_from_with_detector(&cfg_path, Some(&db_path), || {
+                panic!("must not re-detect language after persistence")
+            });
+            assert!(!reloaded.corrupted);
+            assert_eq!(reloaded.config.move_to_top_on_use, MoveToTopMode::Unpinned);
+        }
+
+        // 2. Fresh Inno Setup bootstrap without history.db -> Unpinned and hydrated
+        for raw in ["startup = true\r\n", "lang = \"uk\"\r\nstartup = false\r\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let db_path = dir.path().join("history.db");
+            fs::write(&cfg_path, raw).unwrap();
+
+            let res = Config::load_checked_from_with_detector(&cfg_path, Some(&db_path), || {
+                Language::EN
+            });
+            assert!(!res.corrupted);
+            assert_eq!(res.config.move_to_top_on_use, MoveToTopMode::Unpinned);
+            let hydrated = fs::read_to_string(&cfg_path).unwrap();
+            assert!(hydrated.contains("move_to_top_on_use = \"unpinned\""));
+        }
+
+        // 3. Legacy full config missing move_to_top_on_use -> Off, no Safe Mode
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let db_path = dir.path().join("history.db");
+            fs::write(&db_path, b"sqlite").unwrap();
+            let legacy_toml = concat!(
+                "lang = \"en\"\n",
+                "history_limit = 500\n",
+                "retention_days = 30\n",
+                "ignore_passwords = true\n",
+                "excluded_apps = [\"KeePassXC.exe\"]\n",
+                "last_update_check = 0\n",
+            );
+            fs::write(&cfg_path, legacy_toml).unwrap();
+
+            let res = Config::load_checked_from_with_detector(&cfg_path, Some(&db_path), || {
+                panic!("existing full config must not detect language")
+            });
+            assert!(!res.corrupted);
+            assert_eq!(res.config.move_to_top_on_use, MoveToTopMode::Off);
+        }
+
+        // 4. Inno Setup bootstrap alongside existing history.db -> Off, no Safe Mode
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let db_path = dir.path().join("history.db");
+            fs::write(&db_path, b"sqlite").unwrap();
+            fs::write(&cfg_path, "lang = \"zh\"\r\nstartup = true\r\n").unwrap();
+
+            let res = Config::load_checked_from_with_detector(&cfg_path, Some(&db_path), || {
+                panic!("must not detect language when history.db exists")
+            });
+            assert!(!res.corrupted);
+            assert_eq!(res.config.move_to_top_on_use, MoveToTopMode::Off);
+            let hydrated = fs::read_to_string(&cfg_path).unwrap();
+            assert!(hydrated.contains("move_to_top_on_use = \"off\""));
+        }
+
+        // 5. Safe Mode (missing config with existing history.db, and corrupted config) -> Off
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            let db_path = dir.path().join("history.db");
+            fs::write(&db_path, b"sqlite").unwrap();
+
+            let missing = Config::load_checked_from(&cfg_path, Some(&db_path));
+            assert!(missing.corrupted);
+            assert_eq!(missing.config.move_to_top_on_use, MoveToTopMode::Off);
+
+            fs::write(&cfg_path, "not valid toml = [").unwrap();
+            let corrupt = Config::load_checked_from(&cfg_path, Some(&db_path));
+            assert!(corrupt.corrupted);
+            assert_eq!(corrupt.config.move_to_top_on_use, MoveToTopMode::Off);
+        }
     }
 }

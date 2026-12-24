@@ -227,6 +227,7 @@ pub struct Controller {
     pub shown_glyphs: Vec<PickerEntry>,
     pub picker_group_offsets: Vec<f32>,
     pub preview_item: Option<ClipRecord>,
+    pub pending_focus_clip_id: Option<i64>,
 
     pub pending_undo: Option<ClipRecord>,
     pub pending_paste_error: Option<(PasteFeedback, Instant)>,
@@ -283,6 +284,7 @@ impl Controller {
             shown_glyphs: Vec::new(),
             picker_group_offsets: Vec::new(),
             preview_item: None,
+            pending_focus_clip_id: None,
             pending_undo: None,
             pending_paste_error: None,
             thumb_cache: LruThumbCache::new(64),
@@ -506,6 +508,7 @@ impl Controller {
         app.set_pref_accent(self.config.accent.as_str().into());
         app.set_pref_limit(self.draft_limit.unwrap_or(self.config.history_limit) as i32);
         app.set_pref_days(self.draft_days.unwrap_or(self.config.retention_days) as i32);
+        app.set_pref_move_to_top(self.config.move_to_top_on_use.as_str().into());
         app.set_pref_passwords(self.config.ignore_passwords);
         app.set_pref_check_updates(self.config.check_updates);
         app.set_current_version(CURRENT_VERSION.into());
@@ -1207,6 +1210,7 @@ impl Controller {
         }
         self.section = target_section.to_string();
         self.preview_item = None;
+        self.pending_focus_clip_id = None;
         self.clear_notice(app);
         self.reload_from_db();
         self.apply_theme(app);
@@ -1260,6 +1264,7 @@ impl Controller {
         self.focus_timer.stop();
         self.trim_timer.stop();
         self.popup_visible = false;
+        self.pending_focus_clip_id = None;
         dcomp_backend::mark_adapter_hidden();
         let h = self.ensure_hwnd(app);
         if h != 0 {
@@ -1275,6 +1280,59 @@ impl Controller {
             .start(TimerMode::SingleShot, Duration::from_millis(80), || {
                 dcomp_backend::trim_gpu_if_hidden();
             });
+    }
+
+    fn promote_clip_in_db(&self, id: i64, pinned: bool) -> Option<i64> {
+        if !self.config.move_to_top_on_use.should_promote(pinned) {
+            return None;
+        }
+        self.db.lock().ok().and_then(|d| d.touch_updated_at(id).ok())
+    }
+
+    pub fn focus_clip_by_id(&mut self, app: &AppWindow, clip_id: i64) -> bool {
+        let Some(pos) = self.shown_clips.iter().position(|r| r.id == clip_id) else {
+            return false;
+        };
+        self.view_mut().selected_index = pos;
+        app.set_selected_index(pos as i32);
+        self.sync_selected_clip_meta(app);
+        if pos == 0 {
+            self.view_mut().scroll_y = 0.0;
+            app.set_list_scroll_y(0.0);
+            self.sync_visible_clips(app, 0.0, false);
+        } else {
+            self.scroll_selected_clip_visible(app);
+            self.view_mut().scroll_y = app.get_list_scroll_y();
+        }
+        true
+    }
+
+    pub fn copy_clip_record(
+        &mut self,
+        app: &AppWindow,
+        rec: &ClipRecord,
+        from_preview: bool,
+    ) -> bool {
+        let written = self.write_clip_to_clipboard(rec, false).is_written();
+        if written && let Some(new_ts) = self.promote_clip_in_db(rec.id, rec.pinned) {
+            self.reload_from_db();
+            if from_preview {
+                if let Some(ref mut item) = self.preview_item
+                    && item.id == rec.id
+                {
+                    item.updated_at = new_ts;
+                    let meta = format_clip_meta(item, new_ts, self.config.lang);
+                    let mut pd = app.get_preview_data();
+                    pd.meta = meta.into();
+                    app.set_preview_data(pd);
+                }
+                self.pending_focus_clip_id = Some(rec.id);
+            } else {
+                self.render_current_section(app);
+                self.focus_clip_by_id(app, rec.id);
+            }
+        }
+        written
     }
 
     pub fn write_clip_to_clipboard(&mut self, rec: &ClipRecord, plain: bool) -> ClipboardWriteOutcome {
@@ -1358,6 +1416,9 @@ impl Controller {
             let paste_seq_ref = Arc::clone(&self.paste_seq);
             let initial_clip_seq = current_clipboard_seq();
             let err_mailbox = Arc::clone(&self.paste_error_mailbox);
+            let db_ref = Arc::clone(&self.db);
+            let should_promote = self.config.move_to_top_on_use.should_promote(rec.pinned);
+            let clip_id = rec.id;
             let weak_err = app.as_weak();
             self.hide_popup_window(app);
             std::thread::spawn(move || {
@@ -1380,6 +1441,9 @@ impl Controller {
                     paste_seq_ref.load(Ordering::SeqCst) == my_paste_seq
                 }) {
                     ClipboardWriteOutcome::Written(written_seq) => {
+                        if should_promote && let Ok(d) = db_ref.lock() {
+                            let _ = d.touch_updated_at(clip_id);
+                        }
                         if !paste_into_window(prev, written_seq)
                             && current_clipboard_seq() == written_seq
                         {
@@ -1415,6 +1479,7 @@ impl Controller {
 
         match self.write_clip_to_clipboard_raw(&rec, plain) {
             ClipboardWriteOutcome::Written(seq) => {
+                let _ = self.promote_clip_in_db(rec.id, rec.pinned);
                 self.hide_popup_window(app);
                 self.spawn_paste_into_window(prev, seq, my_paste_seq, app.as_weak());
             }

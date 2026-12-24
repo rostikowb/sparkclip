@@ -493,6 +493,17 @@ impl Database {
         Ok(next)
     }
 
+    /// Updates ONLY `updated_at` to the current Unix timestamp in seconds without modifying
+    /// `created_at`, `source_app`, `pinned`, or any content fields.
+    pub fn touch_updated_at(&self, id: i64) -> rusqlite::Result<i64> {
+        let now = Self::now_secs();
+        self.conn.execute(
+            "UPDATE clips SET updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(now)
+    }
+
     pub fn delete_by_id(&self, id: i64) -> rusqlite::Result<Option<ClipRecord>> {
         let existing = self.get_by_id(id)?;
         if existing.is_some() {
@@ -1257,5 +1268,52 @@ mod tests {
         assert_eq!(merged.created_at, 1000);
         assert_eq!(merged.updated_at, recopied_before_undo.updated_at);
         assert_eq!(merged.source_app, "Chrome");
+    }
+
+    #[test]
+    fn touch_updated_at_promotes_item_to_top_and_preserves_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("h.db"), &dir.path().join("img")).unwrap();
+
+        let id_old = db.insert_text("fn alpha() {}", "VS Code").unwrap();
+        let id_new = db.insert_text("second item", "Notepad").unwrap();
+        assert!(db.toggle_pin(id_old).unwrap());
+
+        db.conn
+            .execute(
+                "UPDATE clips SET created_at = 1000, updated_at = 1000 WHERE id = ?1",
+                params![id_old],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE clips SET created_at = 2000, updated_at = 2000 WHERE id = ?1",
+                params![id_new],
+            )
+            .unwrap();
+
+        let before = db.get_by_id(id_old).unwrap().expect("old record");
+        let summaries_before = db.list_summaries().unwrap();
+        assert_eq!(summaries_before[0].id, id_new);
+        assert_eq!(summaries_before[1].id, id_old);
+
+        let touched_ts = db.touch_updated_at(id_old).unwrap();
+        assert!(touched_ts > 2000);
+
+        let summaries_after = db.list_summaries().unwrap();
+        assert_eq!(summaries_after[0].id, id_old);
+        assert_eq!(summaries_after[0].updated_at, touched_ts);
+        assert_eq!(summaries_after[1].id, id_new);
+
+        let after = db.get_by_id(id_old).unwrap().expect("touched record");
+        assert_eq!(after.updated_at, touched_ts);
+        assert_eq!(after.created_at, before.created_at);
+        assert_eq!(after.source_app, before.source_app);
+        assert_eq!(after.pinned, before.pinned);
+        assert_eq!(after.content_hash, before.content_hash);
+        assert_eq!(after.kind, before.kind);
+        assert_eq!(after.text_content, before.text_content);
+        assert_eq!(after.language, before.language);
+        assert_eq!(after.byte_size, before.byte_size);
     }
 }

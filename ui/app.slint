@@ -178,6 +178,7 @@ export component AppWindow inherits Window {
     in property <string> pref-accent: "auto";
     in property <int> pref-limit: 500;
     in property <int> pref-days: 30;
+    in property <string> pref-move-to-top: "off";
     in property <bool> pref-passwords: true;
     in property <[string]> excluded-apps;
     in property <string> db-summary: "";
@@ -257,6 +258,7 @@ export component AppWindow inherits Window {
     callback set-accent(string);
     callback cycle-limit();
     callback cycle-days();
+    callback cycle-move-to-top();
     callback toggle-passwords();
     callback add-excluded-app(string);
     callback remove-excluded-app(int);
@@ -1253,6 +1255,7 @@ export component AppWindow inherits Window {
                 pref-accent: root.pref-accent;
                 pref-limit: root.pref-limit;
                 pref-days: root.pref-days;
+                pref-move-to-top: root.pref-move-to-top;
                 pref-passwords: root.pref-passwords;
                 excluded-count: root.excluded-apps.length;
                 db-summary: root.db-summary;
@@ -1277,6 +1280,7 @@ export component AppWindow inherits Window {
                 set-accent(a) => { root.set-accent(a); }
                 cycle-limit => { root.cycle-limit(); }
                 cycle-days => { root.cycle-days(); }
+                cycle-move-to-top => { root.cycle-move-to-top(); }
                 toggle-passwords => { root.toggle-passwords(); }
                 open-excluded => { root.open-excluded(); }
                 ask-clear => { root.active-overlay = "confirm-clear"; }

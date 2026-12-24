@@ -279,6 +279,7 @@ export component SettingsView inherits FocusScope {
     in property <string> pref-accent: "auto";
     in property <int> pref-limit: 500;
     in property <int> pref-days: 30;
+    in property <string> pref-move-to-top: "off";
     in property <bool> pref-passwords: true;
     in property <int> excluded-count: 4;
     in property <string> db-summary: "";
@@ -303,6 +304,7 @@ export component SettingsView inherits FocusScope {
     callback set-accent(string);
     callback cycle-limit();
     callback cycle-days();
+    callback cycle-move-to-top();
     callback toggle-passwords();
     callback open-excluded();
     callback ask-clear();
@@ -586,6 +588,17 @@ export component SettingsView inherits FocusScope {
                     y: (parent.height - self.height) / 2;
                     text: I18n.retention-days(pref-days);
                     clicked => { root.cycle-days(); }
+                }
+            }
+
+            SettingRow {
+                label: I18n.set-move-to-top;
+                CycleChip {
+                    y: (parent.height - self.height) / 2;
+                    text: pref-move-to-top == "unpinned" ? I18n.move-top-unpinned
+                        : pref-move-to-top == "all" ? I18n.move-top-all
+                        : I18n.move-top-off;
+                    clicked => { root.cycle-move-to-top(); }
                 }
             }
 

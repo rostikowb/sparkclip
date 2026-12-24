@@ -543,14 +543,15 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
                     .map(|e| write_text(e.glyph.glyph).is_written())
                     .unwrap_or(false)
             } else {
-                let rec = if app.get_page().as_str() == "preview" {
+                let from_preview = app.get_page().as_str() == "preview";
+                let rec = if from_preview {
                     c.preview_item.clone()
                 } else {
                     c.shown_clips
                         .get(c.view().selected_index)
                         .and_then(|s| c.load_full_record(s.id))
                 };
-                rec.map(|r| c.write_clip_to_clipboard(&r, false).is_written())
+                rec.map(|r| c.copy_clip_record(&app, &r, from_preview))
                     .unwrap_or(false)
             };
             let msg = if ok {
@@ -835,21 +836,28 @@ fn register_preview_editor_and_tools_callbacks(
                     if cur == "settings" {
                         c.apply_pending_retention_prune(&app, Some(&ctrl));
                     }
-                    if cur == "preview" {
+                    let pending_focus = if cur == "preview" {
                         c.ocr_seq = c.ocr_seq.wrapping_add(1);
                         app.set_ocr_busy(false);
-                    }
+                        c.pending_focus_clip_id.take()
+                    } else {
+                        None
+                    };
                     c.preview_item = None;
                     let mut pd = app.get_preview_data();
                     pd.full_image = Image::default();
                     app.set_preview_data(pd);
                     app.set_page("list".into());
                     c.render_current_section(&app);
-                    let sy = c.view().scroll_y;
-                    if c.is_picker() {
-                        app.set_picker_scroll_y(sy);
+                    if let Some(focus_id) = pending_focus && c.focus_clip_by_id(&app, focus_id) {
+                        // Focused and scrolled to the promoted item.
                     } else {
-                        app.set_list_scroll_y(sy);
+                        let sy = c.view().scroll_y;
+                        if c.is_picker() {
+                            app.set_picker_scroll_y(sy);
+                        } else {
+                            app.set_list_scroll_y(sy);
+                        }
                     }
                     app.invoke_focus_search();
                 }
@@ -1045,7 +1053,7 @@ fn register_context_menu_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller
             let mut c = ctrl.borrow_mut();
             let ok = c
                 .load_full_record(id)
-                .map(|r| c.write_clip_to_clipboard(&r, false).is_written())
+                .map(|r| c.copy_clip_record(&app, &r, false))
                 .unwrap_or(false);
             let msg = if ok {
                 c.config.lang.text().copied
@@ -1421,6 +1429,19 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
             // Keep intermediate value strictly in draft (never save or push to workers!)
             c.draft_days = Some(next);
             c.sync_settings_props_light(&app);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_cycle_move_to_top(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            if c.commit_config_change(&app, &ctrl, |cfg| {
+                cfg.move_to_top_on_use = cfg.move_to_top_on_use.cycle();
+            }) {
+                c.sync_settings_props(&app);
+            }
         });
     }
     {
