@@ -1,11 +1,13 @@
 use crate::i18n::Language;
 use crate::win32::system::to_wide;
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_HOTKEY_ALREADY_REGISTERED, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
@@ -37,14 +39,15 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_APP_WAKE: u32 = WM_APP + 2;
 const WM_APP_HOTKEY_MAIN: u32 = WM_APP + 3;
 const WM_APP_HOTKEY_EMOJI: u32 = WM_APP + 4;
-const WM_APP_RELOAD_KEYS: u32 = WM_APP + 5;
+const WM_APP_HOTKEY_CMD: u32 = WM_APP + 5;
 const WM_APP_UPDATE_TRAY: u32 = WM_APP + 6;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 7;
 const WM_APP_QUIT_APP: u32 = WM_APP + 8;
 const WM_APP_TRAY_BALLOON: u32 = WM_APP + 9;
 
-const HOTKEY_ID_MAIN: i32 = 1;
-const HOTKEY_ID_EMOJI: i32 = 2;
+pub const HOTKEY_ID_MAIN_A: i32 = 1;
+pub const HOTKEY_ID_EMOJI: i32 = 2;
+pub const HOTKEY_ID_MAIN_B: i32 = 3;
 
 const MENU_OPEN: usize = 1001;
 const MENU_PAUSE: usize = 1002;
@@ -52,6 +55,72 @@ const MENU_CLEAR: usize = 1003;
 const MENU_SETTINGS: usize = 1004;
 const MENU_QUIT: usize = 1005;
 const MENU_RESUME: usize = 1006;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyErrorKind {
+    AlreadyRegistered,
+    AccessDenied,
+    HookInstallFailed,
+    InvalidHotkey,
+    Win32Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyError {
+    pub kind: HotkeyErrorKind,
+    pub win32_code: Option<u32>,
+}
+
+impl HotkeyError {
+    pub fn invalid() -> Self {
+        Self {
+            kind: HotkeyErrorKind::InvalidHotkey,
+            win32_code: None,
+        }
+    }
+
+    pub fn from_register_hotkey_code(code: u32) -> Self {
+        if code == ERROR_HOTKEY_ALREADY_REGISTERED.0 {
+            Self {
+                kind: HotkeyErrorKind::AlreadyRegistered,
+                win32_code: Some(code),
+            }
+        } else if code == ERROR_ACCESS_DENIED.0 {
+            Self {
+                kind: HotkeyErrorKind::AccessDenied,
+                win32_code: Some(code),
+            }
+        } else {
+            Self {
+                kind: HotkeyErrorKind::Win32Error,
+                win32_code: (code != 0).then_some(code),
+            }
+        }
+    }
+
+    pub fn from_hook_error_code(code: u32) -> Self {
+        if code == ERROR_ACCESS_DENIED.0 {
+            Self {
+                kind: HotkeyErrorKind::AccessDenied,
+                win32_code: Some(code),
+            }
+        } else {
+            Self {
+                kind: HotkeyErrorKind::HookInstallFailed,
+                win32_code: (code != 0).then_some(code),
+            }
+        }
+    }
+}
+
+fn extract_win32_code(err: &windows::core::Error) -> u32 {
+    let hr = err.code().0 as u32;
+    if (hr & 0xFFFF_0000) == 0x8007_0000 {
+        hr & 0xFFFF
+    } else {
+        unsafe { GetLastError().0 }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ServiceEvent {
@@ -62,8 +131,320 @@ pub enum ServiceEvent {
     PausedChanged(bool),
     ClearUnpinned,
     OpenSettings,
-    HotkeyRegisterFailed(String),
+    MainHotkeyStaged {
+        req_id: u64,
+        hotkey: String,
+        previous: String,
+        result: Result<(), HotkeyError>,
+        restore_error: Option<HotkeyError>,
+    },
+    MainHotkeyAborted {
+        req_id: u64,
+        previous: String,
+        restore_result: Result<(), HotkeyError>,
+    },
+    StartupHotkeyFailed {
+        hotkey: String,
+        error: HotkeyError,
+    },
+    EmojiHookFailed {
+        error: HotkeyError,
+    },
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainRegistration {
+    Slot { slot_id: i32, key: ParsedHotkey },
+    Hook { key: ParsedHotkey },
+}
+
+impl MainRegistration {
+    pub fn key(self) -> ParsedHotkey {
+        match self {
+            Self::Slot { key, .. } | Self::Hook { key } => key,
+        }
+    }
+
+    pub fn uses_hook(self) -> bool {
+        matches!(self, Self::Hook { .. })
+    }
+}
+
+pub trait HotkeyBackend {
+    fn register_hotkey(&mut self, slot_id: i32, key: ParsedHotkey) -> Result<(), HotkeyError>;
+    fn unregister_hotkey(&mut self, slot_id: i32);
+    fn ensure_ll_hook(&mut self) -> Result<(), HotkeyError>;
+    fn release_ll_hook_if_unused(&mut self, main_needs_hook: bool, emoji_needs_hook: bool);
+    fn set_hook_main_key(&mut self, key: Option<ParsedHotkey>);
+    fn set_active_main_slot(&mut self, slot_id: i32);
+    fn set_hook_emoji_state(&mut self, emoji_key: Option<ParsedHotkey>, replace_win_emoji: bool);
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedMainHotkey {
+    pub req_id: u64,
+    pub spec: String,
+    pub registration: MainRegistration,
+    pub reused_active: bool,
+}
+
+/// Manages staged vs active registration slots for the main clipboard hotkey so
+/// switching hotkeys never unregisters the working shortcut before the new one succeeds,
+/// and `WM_HOTKEY` events from any non-active (staged or obsolete) slot are ignored.
+#[derive(Debug, Default)]
+pub struct MainHotkeyManager {
+    active: Option<(String, MainRegistration)>,
+    staged: Option<StagedMainHotkey>,
+}
+
+impl MainHotkeyManager {
+    pub fn active_slot_id(&self) -> i32 {
+        match self.active {
+            Some((_, MainRegistration::Slot { slot_id, .. })) => slot_id,
+            _ => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn active_spec(&self) -> Option<&str> {
+        self.active.as_ref().map(|(s, _)| s.as_str())
+    }
+
+    pub fn main_needs_hook(&self) -> bool {
+        let active_hook = self
+            .active
+            .as_ref()
+            .is_some_and(|(_, reg)| reg.uses_hook());
+        let staged_hook = self
+            .staged
+            .as_ref()
+            .is_some_and(|s| s.registration.uses_hook());
+        active_hook || staged_hook
+    }
+
+    fn next_free_slot(&self) -> i32 {
+        match self.active_slot_id() {
+            HOTKEY_ID_MAIN_A => HOTKEY_ID_MAIN_B,
+            _ => HOTKEY_ID_MAIN_A,
+        }
+    }
+
+    fn clear_staged(&mut self, backend: &mut impl HotkeyBackend, emoji_needs_hook: bool) {
+        if let Some(staged) = self.staged.take() {
+            if !staged.reused_active
+                && let MainRegistration::Slot { slot_id, .. } = staged.registration
+            {
+                backend.unregister_hotkey(slot_id);
+            }
+            backend.release_ll_hook_if_unused(self.main_needs_hook(), emoji_needs_hook);
+        }
+    }
+
+    /// Stages `spec` on the non-active slot (or installs `WH_KEYBOARD_LL` for `Win+` hotkeys)
+    /// WITHOUT deactivating or unregistering the current active shortcut.
+    pub fn stage(
+        &mut self,
+        backend: &mut impl HotkeyBackend,
+        req_id: u64,
+        spec: &str,
+        emoji_needs_hook: bool,
+    ) -> Result<(), HotkeyError> {
+        // Any superseded staged transaction is cleaned up first so rapid switches never leak slots.
+        self.clear_staged(backend, emoji_needs_hook);
+
+        let parsed = ParsedHotkey::parse(spec).ok_or_else(HotkeyError::invalid)?;
+
+        if let Some((_, reg)) = self.active
+            && reg.key() == parsed
+        {
+            self.staged = Some(StagedMainHotkey {
+                req_id,
+                spec: spec.to_string(),
+                registration: reg,
+                reused_active: true,
+            });
+            return Ok(());
+        }
+
+        if parsed.win {
+            backend.ensure_ll_hook()?;
+            self.staged = Some(StagedMainHotkey {
+                req_id,
+                spec: spec.to_string(),
+                registration: MainRegistration::Hook { key: parsed },
+                reused_active: false,
+            });
+            Ok(())
+        } else {
+            let slot_id = self.next_free_slot();
+            backend.register_hotkey(slot_id, parsed)?;
+            // Slot is staged only; active slot remains unchanged until commit().
+            self.staged = Some(StagedMainHotkey {
+                req_id,
+                spec: spec.to_string(),
+                registration: MainRegistration::Slot {
+                    slot_id,
+                    key: parsed,
+                },
+                reused_active: false,
+            });
+            Ok(())
+        }
+    }
+
+    /// Promotes the staged shortcut matching `req_id` to active and tears down the previous one.
+    pub fn commit(
+        &mut self,
+        backend: &mut impl HotkeyBackend,
+        req_id: u64,
+        emoji_needs_hook: bool,
+    ) -> bool {
+        if self.staged.as_ref().map(|s| s.req_id) != Some(req_id) {
+            return false;
+        }
+        let staged = self.staged.take().unwrap();
+        if staged.reused_active {
+            if let Some((ref mut spec, _)) = self.active {
+                *spec = staged.spec;
+            }
+            return true;
+        }
+
+        let old = self.active.take();
+        match staged.registration {
+            MainRegistration::Slot { slot_id, .. } => {
+                backend.set_hook_main_key(None);
+                backend.set_active_main_slot(slot_id);
+            }
+            MainRegistration::Hook { key } => {
+                backend.set_active_main_slot(0);
+                backend.set_hook_main_key(Some(key));
+            }
+        }
+        self.active = Some((staged.spec, staged.registration));
+
+        if let Some((_, MainRegistration::Slot { slot_id: old_slot, .. })) = old {
+            backend.unregister_hotkey(old_slot);
+        }
+        backend.release_ll_hook_if_unused(self.main_needs_hook(), emoji_needs_hook);
+        true
+    }
+
+    /// Ensures `expected_spec` is currently active. If it is already active (normal staged-slot
+    /// path), returns `Ok(())` without re-registering. Otherwise attempts to re-register it and
+    /// returns `Err(restore_err)` honestly if restoration fails.
+    pub fn ensure_previous_active(
+        &mut self,
+        backend: &mut impl HotkeyBackend,
+        req_id: u64,
+        previous_spec: &str,
+        emoji_needs_hook: bool,
+    ) -> Result<(), HotkeyError> {
+        if let Some(prev_parsed) = ParsedHotkey::parse(previous_spec)
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|(_, reg)| reg.key() == prev_parsed)
+        {
+            return Ok(());
+        }
+        let restore_req = req_id.wrapping_add(0x8000_0000_0000_0000);
+        self.stage(backend, restore_req, previous_spec, emoji_needs_hook)?;
+        self.commit(backend, restore_req, emoji_needs_hook);
+        Ok(())
+    }
+
+    /// Aborts a staged transaction (e.g. after `config.toml` write failure) and verifies that
+    /// `previous_spec` is active. If `previous_spec` is not currently active, attempts to
+    /// restore it and returns `Err(restore_err)` honestly if restoration also fails.
+    pub fn abort_and_restore(
+        &mut self,
+        backend: &mut impl HotkeyBackend,
+        req_id: u64,
+        previous_spec: &str,
+        emoji_needs_hook: bool,
+    ) -> Result<(), HotkeyError> {
+        if self.staged.as_ref().map(|s| s.req_id) == Some(req_id) {
+            self.clear_staged(backend, emoji_needs_hook);
+        }
+        self.ensure_previous_active(backend, req_id, previous_spec, emoji_needs_hook)
+    }
+
+    /// Initial registration at Win32 service startup.
+    pub fn register_initial(
+        &mut self,
+        backend: &mut impl HotkeyBackend,
+        spec: &str,
+        emoji_needs_hook: bool,
+    ) -> Result<(), HotkeyError> {
+        self.stage(backend, 0, spec, emoji_needs_hook)?;
+        self.commit(backend, 0, emoji_needs_hook);
+        Ok(())
+    }
+}
+
+/// Applies ONLY emoji shortcut settings without touching the active main hotkey registration.
+/// Returns `Ok(emoji_needs_hook)` or `Err(error)` if `SetWindowsHookExW` fails.
+pub fn apply_emoji_hotkeys(
+    backend: &mut impl HotkeyBackend,
+    emoji_spec: &str,
+    replace_win_emoji: bool,
+    main_needs_hook: bool,
+) -> Result<bool, HotkeyError> {
+    backend.unregister_hotkey(HOTKEY_ID_EMOJI);
+    backend.set_hook_emoji_state(None, false);
+
+    let mut emoji_hook_key: Option<ParsedHotkey> = None;
+    let mut emoji_needs_hook = replace_win_emoji;
+
+    if let Some(hk) = ParsedHotkey::parse(emoji_spec) {
+        if hk.win {
+            emoji_hook_key = Some(hk);
+            emoji_needs_hook = true;
+        } else {
+            let _ = backend.register_hotkey(HOTKEY_ID_EMOJI, hk);
+        }
+    }
+
+    if emoji_needs_hook {
+        if let Err(err) = backend.ensure_ll_hook() {
+            backend.set_hook_emoji_state(None, false);
+            backend.release_ll_hook_if_unused(main_needs_hook, false);
+            return Err(err);
+        }
+        backend.set_hook_emoji_state(emoji_hook_key, replace_win_emoji);
+    } else {
+        backend.release_ll_hook_if_unused(main_needs_hook, false);
+    }
+
+    Ok(emoji_needs_hook)
+}
+
+/// Returns `true` ONLY when `WM_HOTKEY`'s `wparam` matches the currently active main slot.
+/// Non-active (staged or obsolete) main slots are strictly ignored.
+pub fn should_dispatch_main_wm_hotkey(active_main_slot: i32, incoming_id: i32) -> bool {
+    active_main_slot != 0 && incoming_id == active_main_slot
+}
+
+#[derive(Debug, Clone)]
+enum HotkeyCommand {
+    StageMain {
+        req_id: u64,
+        spec: String,
+        previous_spec: String,
+    },
+    CommitMain {
+        req_id: u64,
+    },
+    AbortMain {
+        req_id: u64,
+        previous_spec: String,
+    },
+    ReloadEmoji {
+        emoji_spec: String,
+        replace_win_emoji: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,14 +554,17 @@ impl ParsedHotkey {
 }
 
 static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_MAIN_SLOT: AtomicI32 = AtomicI32::new(0);
 static HOOK_MAIN_KEY: AtomicU32 = AtomicU32::new(0);
 static HOOK_EMOJI_KEY: AtomicU32 = AtomicU32::new(0);
 static HOOK_WIN_EMOJI: AtomicBool = AtomicBool::new(false);
 static TRAY_LANG: AtomicUsize = AtomicUsize::new(0);
 static TRAY_PAUSED: AtomicBool = AtomicBool::new(false);
 static EVENT_TX: OnceLock<mpsc::Sender<ServiceEvent>> = OnceLock::new();
-static CURRENT_KEYS: std::sync::Mutex<(String, String, bool)> =
+static INITIAL_KEYS: std::sync::Mutex<(String, String, bool)> =
     std::sync::Mutex::new((String::new(), String::new(), true));
+static HOTKEY_COMMANDS: std::sync::Mutex<VecDeque<HotkeyCommand>> =
+    std::sync::Mutex::new(VecDeque::new());
 static PENDING_BALLOON: std::sync::Mutex<Option<(String, String, bool)>> =
     std::sync::Mutex::new(None);
 
@@ -330,16 +714,42 @@ pub struct ServiceHandle {
 }
 
 impl ServiceHandle {
-    pub fn reload_hotkeys(&self, main_key: &str, emoji_key: &str, replace_win_emoji: bool) {
-        if let Ok(mut g) = CURRENT_KEYS.lock() {
-            *g = (main_key.to_string(), emoji_key.to_string(), replace_win_emoji);
+    fn post_hotkey_cmd(&self, cmd: HotkeyCommand) {
+        if let Ok(mut q) = HOTKEY_COMMANDS.lock() {
+            q.push_back(cmd);
         }
         let hwnd = HWND(self.hwnd as *mut c_void);
         if !hwnd.0.is_null() {
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_APP_RELOAD_KEYS, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_APP_HOTKEY_CMD, WPARAM(0), LPARAM(0));
             }
         }
+    }
+
+    pub fn stage_main_hotkey(&self, req_id: u64, main_key: &str, previous_key: &str) {
+        self.post_hotkey_cmd(HotkeyCommand::StageMain {
+            req_id,
+            spec: main_key.to_string(),
+            previous_spec: previous_key.to_string(),
+        });
+    }
+
+    pub fn commit_main_hotkey(&self, req_id: u64) {
+        self.post_hotkey_cmd(HotkeyCommand::CommitMain { req_id });
+    }
+
+    pub fn abort_main_hotkey(&self, req_id: u64, previous_key: &str) {
+        self.post_hotkey_cmd(HotkeyCommand::AbortMain {
+            req_id,
+            previous_spec: previous_key.to_string(),
+        });
+    }
+
+    pub fn reload_emoji_hotkeys(&self, emoji_key: &str, replace_win_emoji: bool) {
+        self.post_hotkey_cmd(HotkeyCommand::ReloadEmoji {
+            emoji_spec: emoji_key.to_string(),
+            replace_win_emoji,
+        });
     }
 
     /// Updates ONLY the tray language and triggers a tooltip/menu refresh.
@@ -391,7 +801,7 @@ pub fn start_background_service(
     on_event: impl Fn(ServiceEvent) + Send + 'static,
 ) -> ServiceHandle {
     TRAY_LANG.store(lang.index(), Ordering::SeqCst);
-    if let Ok(mut g) = CURRENT_KEYS.lock() {
+    if let Ok(mut g) = INITIAL_KEYS.lock() {
         *g = (main_hotkey, emoji_hotkey, replace_win_emoji);
     }
 
@@ -458,73 +868,193 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
     let _ = AddClipboardFormatListener(hwnd);
     add_tray_icon(hwnd);
 
-    let mut ll_hook: Option<HHOOK> = None;
-    apply_hotkeys(hwnd, &mut ll_hook);
+    let mut backend = Win32HotkeyBackend {
+        hwnd,
+        ll_hook: None,
+    };
+    let mut main_mgr = MainHotkeyManager::default();
+    let (init_main, init_emoji, init_replace_win_emoji) = INITIAL_KEYS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| (String::new(), String::new(), false));
+
+    let mut emoji_needs_hook = match apply_emoji_hotkeys(
+        &mut backend,
+        &init_emoji,
+        init_replace_win_emoji,
+        false,
+    ) {
+        Ok(needs) => needs,
+        Err(error) => {
+            emit(ServiceEvent::EmojiHookFailed { error });
+            false
+        }
+    };
+
+    if let Err(error) = main_mgr.register_initial(&mut backend, &init_main, emoji_needs_hook) {
+        emit(ServiceEvent::StartupHotkeyFailed {
+            hotkey: init_main,
+            error,
+        });
+    }
 
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-        if msg.message == WM_APP_RELOAD_KEYS {
-            apply_hotkeys(hwnd, &mut ll_hook);
+        if msg.message == WM_APP_HOTKEY_CMD {
+            let pending: Vec<HotkeyCommand> = HOTKEY_COMMANDS
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            for cmd in pending {
+                match cmd {
+                    HotkeyCommand::StageMain {
+                        req_id,
+                        spec,
+                        previous_spec,
+                    } => {
+                        let result =
+                            main_mgr.stage(&mut backend, req_id, &spec, emoji_needs_hook);
+                        let restore_error = if result.is_err() {
+                            main_mgr
+                                .ensure_previous_active(
+                                    &mut backend,
+                                    req_id,
+                                    &previous_spec,
+                                    emoji_needs_hook,
+                                )
+                                .err()
+                        } else {
+                            None
+                        };
+                        emit(ServiceEvent::MainHotkeyStaged {
+                            req_id,
+                            hotkey: spec,
+                            previous: previous_spec,
+                            result,
+                            restore_error,
+                        });
+                    }
+                    HotkeyCommand::CommitMain { req_id } => {
+                        main_mgr.commit(&mut backend, req_id, emoji_needs_hook);
+                    }
+                    HotkeyCommand::AbortMain {
+                        req_id,
+                        previous_spec,
+                    } => {
+                        let restore_result = main_mgr.abort_and_restore(
+                            &mut backend,
+                            req_id,
+                            &previous_spec,
+                            emoji_needs_hook,
+                        );
+                        emit(ServiceEvent::MainHotkeyAborted {
+                            req_id,
+                            previous: previous_spec,
+                            restore_result,
+                        });
+                    }
+                    HotkeyCommand::ReloadEmoji {
+                        emoji_spec,
+                        replace_win_emoji,
+                    } => {
+                        match apply_emoji_hotkeys(
+                            &mut backend,
+                            &emoji_spec,
+                            replace_win_emoji,
+                            main_mgr.main_needs_hook(),
+                        ) {
+                            Ok(needs) => emoji_needs_hook = needs,
+                            Err(error) => {
+                                emoji_needs_hook = false;
+                                emit(ServiceEvent::EmojiHookFailed { error });
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    if let Some(h) = ll_hook.take() {
+    if let Some(h) = backend.ll_hook.take() {
         let _ = UnhookWindowsHookEx(h);
     }
-    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_MAIN);
+    ACTIVE_MAIN_SLOT.store(0, Ordering::SeqCst);
+    HOOK_MAIN_KEY.store(0, Ordering::SeqCst);
+    HOOK_EMOJI_KEY.store(0, Ordering::SeqCst);
+    HOOK_WIN_EMOJI.store(false, Ordering::SeqCst);
+    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_MAIN_A);
+    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_MAIN_B);
     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_EMOJI);
     let _ = RemoveClipboardFormatListener(hwnd);
     remove_tray_icon(hwnd);
 }
 
-unsafe fn apply_hotkeys(hwnd: HWND, ll_hook: &mut Option<HHOOK>) {
-    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_MAIN);
-    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_EMOJI);
-    HOOK_MAIN_KEY.store(0, Ordering::SeqCst);
-    HOOK_EMOJI_KEY.store(0, Ordering::SeqCst);
-    HOOK_MAIN_HELD.store(false, Ordering::SeqCst);
-    HOOK_EMOJI_CUSTOM_HELD.store(false, Ordering::SeqCst);
-    HOOK_WIN_DOT_HELD.store(false, Ordering::SeqCst);
-    HOOK_WIN_SEMI_HELD.store(false, Ordering::SeqCst);
+struct Win32HotkeyBackend {
+    hwnd: HWND,
+    ll_hook: Option<HHOOK>,
+}
 
-    let (main_s, emoji_s, replace_win_emoji) = CURRENT_KEYS
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_else(|_| (String::new(), String::new(), false));
+impl HotkeyBackend for Win32HotkeyBackend {
+    fn register_hotkey(&mut self, slot_id: i32, key: ParsedHotkey) -> Result<(), HotkeyError> {
+        unsafe {
+            RegisterHotKey(Some(self.hwnd), slot_id, key.to_register_mods(), key.vk).map_err(
+                |err| HotkeyError::from_register_hotkey_code(extract_win32_code(&err)),
+            )
+        }
+    }
 
-    HOOK_WIN_EMOJI.store(replace_win_emoji, Ordering::SeqCst);
-    let mut needs_hook = replace_win_emoji;
+    fn unregister_hotkey(&mut self, slot_id: i32) {
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.hwnd), slot_id);
+        }
+    }
 
-    if let Some(hk) = ParsedHotkey::parse(&main_s) {
-        if hk.win {
-            HOOK_MAIN_KEY.store(hk.pack_u32(), Ordering::SeqCst);
-            needs_hook = true;
-        } else if RegisterHotKey(Some(hwnd), HOTKEY_ID_MAIN, hk.to_register_mods(), hk.vk).is_err()
+    fn ensure_ll_hook(&mut self) -> Result<(), HotkeyError> {
+        if self.ll_hook.is_some() {
+            return Ok(());
+        }
+        unsafe {
+            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
+                Ok(h) if !h.is_invalid() => {
+                    self.ll_hook = Some(h);
+                    Ok(())
+                }
+                Ok(_) => Err(HotkeyError::from_hook_error_code(GetLastError().0)),
+                Err(err) => Err(HotkeyError::from_hook_error_code(extract_win32_code(&err))),
+            }
+        }
+    }
+
+    fn release_ll_hook_if_unused(&mut self, main_needs_hook: bool, emoji_needs_hook: bool) {
+        if !main_needs_hook
+            && !emoji_needs_hook
+            && let Some(h) = self.ll_hook.take()
         {
-            emit(ServiceEvent::HotkeyRegisterFailed(main_s.clone()));
+            unsafe {
+                let _ = UnhookWindowsHookEx(h);
+            }
         }
     }
 
-    if let Some(hk) = ParsedHotkey::parse(&emoji_s) {
-        if hk.win {
-            HOOK_EMOJI_KEY.store(hk.pack_u32(), Ordering::SeqCst);
-            needs_hook = true;
-        } else {
-            let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_EMOJI, hk.to_register_mods(), hk.vk);
-        }
+    fn set_hook_main_key(&mut self, key: Option<ParsedHotkey>) {
+        HOOK_MAIN_KEY.store(key.map_or(0, ParsedHotkey::pack_u32), Ordering::SeqCst);
+        HOOK_MAIN_HELD.store(false, Ordering::SeqCst);
     }
 
-    if needs_hook && ll_hook.is_none() {
-        if let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
-            *ll_hook = Some(h);
-        }
-    } else if !needs_hook
-        && let Some(h) = ll_hook.take() {
-            let _ = UnhookWindowsHookEx(h);
-        }
+    fn set_active_main_slot(&mut self, slot_id: i32) {
+        ACTIVE_MAIN_SLOT.store(slot_id, Ordering::SeqCst);
+    }
+
+    fn set_hook_emoji_state(&mut self, emoji_key: Option<ParsedHotkey>, replace_win_emoji: bool) {
+        HOOK_EMOJI_KEY.store(emoji_key.map_or(0, ParsedHotkey::pack_u32), Ordering::SeqCst);
+        HOOK_WIN_EMOJI.store(replace_win_emoji, Ordering::SeqCst);
+        HOOK_EMOJI_CUSTOM_HELD.store(false, Ordering::SeqCst);
+        HOOK_WIN_DOT_HELD.store(false, Ordering::SeqCst);
+        HOOK_WIN_SEMI_HELD.store(false, Ordering::SeqCst);
+    }
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -786,10 +1316,11 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY => {
-            match wparam.0 as i32 {
-                HOTKEY_ID_MAIN => emit(ServiceEvent::OpenClipboard),
-                HOTKEY_ID_EMOJI => emit(ServiceEvent::OpenEmoji),
-                _ => {}
+            let incoming = wparam.0 as i32;
+            if should_dispatch_main_wm_hotkey(ACTIVE_MAIN_SLOT.load(Ordering::SeqCst), incoming) {
+                emit(ServiceEvent::OpenClipboard);
+            } else if incoming == HOTKEY_ID_EMOJI {
+                emit(ServiceEvent::OpenEmoji);
             }
             LRESULT(0)
         }
@@ -961,5 +1492,256 @@ mod tests {
         let e2 = current_capture_epoch();
         assert!(e2 > e1);
         assert!(!is_recording_paused());
+    }
+
+    #[derive(Default)]
+    struct MockHotkeyBackend {
+        registered_slots: std::collections::HashMap<i32, ParsedHotkey>,
+        register_calls: Vec<(i32, ParsedHotkey)>,
+        unregister_calls: Vec<i32>,
+        fail_register_key: Option<(ParsedHotkey, HotkeyError)>,
+        fail_hook: Option<HotkeyError>,
+        hook_installed: bool,
+        hook_install_attempts: usize,
+        hook_main_key: Option<ParsedHotkey>,
+        active_main_slot: i32,
+        hook_emoji_key: Option<ParsedHotkey>,
+        replace_win_emoji: bool,
+    }
+
+    impl HotkeyBackend for MockHotkeyBackend {
+        fn register_hotkey(&mut self, slot_id: i32, key: ParsedHotkey) -> Result<(), HotkeyError> {
+            self.register_calls.push((slot_id, key));
+            if let Some((fail_key, ref err)) = self.fail_register_key
+                && fail_key == key
+            {
+                return Err(err.clone());
+            }
+            self.registered_slots.insert(slot_id, key);
+            Ok(())
+        }
+
+        fn unregister_hotkey(&mut self, slot_id: i32) {
+            self.unregister_calls.push(slot_id);
+            self.registered_slots.remove(&slot_id);
+        }
+
+        fn ensure_ll_hook(&mut self) -> Result<(), HotkeyError> {
+            if self.hook_installed {
+                return Ok(());
+            }
+            self.hook_install_attempts += 1;
+            if let Some(ref err) = self.fail_hook {
+                return Err(err.clone());
+            }
+            self.hook_installed = true;
+            Ok(())
+        }
+
+        fn release_ll_hook_if_unused(&mut self, main_needs_hook: bool, emoji_needs_hook: bool) {
+            if !main_needs_hook && !emoji_needs_hook {
+                self.hook_installed = false;
+            }
+        }
+
+        fn set_hook_main_key(&mut self, key: Option<ParsedHotkey>) {
+            self.hook_main_key = key;
+        }
+
+        fn set_active_main_slot(&mut self, slot_id: i32) {
+            self.active_main_slot = slot_id;
+        }
+
+        fn set_hook_emoji_state(&mut self, emoji_key: Option<ParsedHotkey>, replace_win_emoji: bool) {
+            self.hook_emoji_key = emoji_key;
+            self.replace_win_emoji = replace_win_emoji;
+        }
+    }
+
+    #[test]
+    fn staged_slot_is_ignored_by_wm_hotkey_until_commit_and_old_slot_is_ignored_after() {
+        let mut backend = MockHotkeyBackend::default();
+        let mut mgr = MainHotkeyManager::default();
+
+        // Start on Alt+V -> active on slot A
+        mgr.register_initial(&mut backend, "Alt+V", false).unwrap();
+        assert_eq!(mgr.active_slot_id(), HOTKEY_ID_MAIN_A);
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
+        assert!(should_dispatch_main_wm_hotkey(backend.active_main_slot, HOTKEY_ID_MAIN_A));
+        assert!(!should_dispatch_main_wm_hotkey(backend.active_main_slot, HOTKEY_ID_MAIN_B));
+
+        // Stage Ctrl+Shift+V -> registered on slot B, while slot A remains the ONLY active slot
+        mgr.stage(&mut backend, 1, "Ctrl+Shift+V", false).unwrap();
+        assert!(backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_A));
+        assert!(backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_B));
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
+        assert!(should_dispatch_main_wm_hotkey(backend.active_main_slot, HOTKEY_ID_MAIN_A));
+        assert!(
+            !should_dispatch_main_wm_hotkey(backend.active_main_slot, HOTKEY_ID_MAIN_B),
+            "WM_HOTKEY from staged non-active slot B MUST be ignored"
+        );
+
+        // Commit req 1 -> slot B becomes active, slot A is unregistered and ignored
+        assert!(mgr.commit(&mut backend, 1, false));
+        assert_eq!(mgr.active_slot_id(), HOTKEY_ID_MAIN_B);
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_B);
+        assert!(!backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_A));
+        assert!(backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_B));
+        assert!(!should_dispatch_main_wm_hotkey(backend.active_main_slot, HOTKEY_ID_MAIN_A));
+        assert!(should_dispatch_main_wm_hotkey(backend.active_main_slot, HOTKEY_ID_MAIN_B));
+        assert!(!should_dispatch_main_wm_hotkey(0, HOTKEY_ID_MAIN_A));
+    }
+
+    #[test]
+    fn register_or_hook_failure_preserves_previous_active_shortcut_and_classifies_errors() {
+        let mut backend = MockHotkeyBackend::default();
+        let mut mgr = MainHotkeyManager::default();
+
+        mgr.register_initial(&mut backend, "Alt+V", false).unwrap();
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
+
+        // 1. RegisterHotKey conflict (ERROR_HOTKEY_ALREADY_REGISTERED = 1409)
+        let cs_v = ParsedHotkey::parse("Ctrl+Shift+V").unwrap();
+        backend.fail_register_key = Some((cs_v, HotkeyError::from_register_hotkey_code(1409)));
+        let err = mgr.stage(&mut backend, 2, "Ctrl+Shift+V", false).unwrap_err();
+        assert_eq!(err.kind, HotkeyErrorKind::AlreadyRegistered);
+        assert_eq!(err.win32_code, Some(1409));
+        assert_eq!(mgr.active_spec(), Some("Alt+V"));
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
+        assert!(backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_A));
+
+        // 2. RegisterHotKey access denied (ERROR_ACCESS_DENIED = 5)
+        let ctrl_grave = ParsedHotkey::parse("Ctrl+`").unwrap();
+        backend.fail_register_key = Some((ctrl_grave, HotkeyError::from_register_hotkey_code(5)));
+        let err = mgr.stage(&mut backend, 3, "Ctrl+`", false).unwrap_err();
+        assert_eq!(err.kind, HotkeyErrorKind::AccessDenied);
+        assert_eq!(err.win32_code, Some(5));
+        assert_eq!(mgr.active_spec(), Some("Alt+V"));
+
+        // 3. SetWindowsHookExW failure when switching to Win+V
+        backend.fail_hook = Some(HotkeyError::from_hook_error_code(1428));
+        let err = mgr.stage(&mut backend, 4, "Win+V", false).unwrap_err();
+        assert_eq!(err.kind, HotkeyErrorKind::HookInstallFailed);
+        assert_eq!(err.win32_code, Some(1428));
+        assert!(!backend.hook_installed);
+        assert_eq!(mgr.active_spec(), Some("Alt+V"));
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
+    }
+
+    #[test]
+    fn abort_after_config_save_failure_unregisters_staged_and_reports_honest_restore_failure() {
+        let mut backend = MockHotkeyBackend::default();
+        let mut mgr = MainHotkeyManager::default();
+
+        // Normal case: active Alt+V, stage Ctrl+Shift+V, then config.toml save fails -> abort
+        mgr.register_initial(&mut backend, "Alt+V", false).unwrap();
+        mgr.stage(&mut backend, 10, "Ctrl+Shift+V", false).unwrap();
+        assert!(backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_B));
+
+        let restore_res = mgr.abort_and_restore(&mut backend, 10, "Alt+V", false);
+        assert!(restore_res.is_ok());
+        assert!(!backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_B));
+        assert!(backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_A));
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
+        assert_eq!(mgr.active_spec(), Some("Alt+V"));
+
+        // Edge case: previous shortcut was NOT active (e.g. failed at startup) and restore ALSO fails
+        let mut backend2 = MockHotkeyBackend::default();
+        let mut mgr2 = MainHotkeyManager::default();
+        let alt_v = ParsedHotkey::parse("Alt+V").unwrap();
+        backend2.fail_register_key = Some((alt_v, HotkeyError::from_register_hotkey_code(1409)));
+        assert!(mgr2.register_initial(&mut backend2, "Alt+V", false).is_err());
+
+        mgr2.stage(&mut backend2, 11, "Ctrl+Shift+V", false).unwrap();
+        let restore_err = mgr2
+            .abort_and_restore(&mut backend2, 11, "Alt+V", false)
+            .unwrap_err();
+        assert_eq!(restore_err.kind, HotkeyErrorKind::AlreadyRegistered);
+        assert!(backend2.registered_slots.is_empty());
+        assert_eq!(backend2.active_main_slot, 0);
+    }
+
+    #[test]
+    fn rapid_switching_cleans_up_superseded_staged_slots_and_ignores_stale_commits() {
+        let mut backend = MockHotkeyBackend::default();
+        let mut mgr = MainHotkeyManager::default();
+
+        mgr.register_initial(&mut backend, "Win+V", false).unwrap();
+        assert!(backend.hook_installed);
+        assert!(backend.hook_main_key.is_some());
+
+        // Rapid stage 1 (Alt+V) then stage 2 (Ctrl+Shift+V) before commit
+        mgr.stage(&mut backend, 1, "Alt+V", false).unwrap();
+        assert!(backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_A));
+        mgr.stage(&mut backend, 2, "Ctrl+Shift+V", false).unwrap();
+        assert_eq!(
+            backend.registered_slots.get(&HOTKEY_ID_MAIN_A),
+            ParsedHotkey::parse("Ctrl+Shift+V").as_ref()
+        );
+        // Stale commit for req 1 must be ignored
+        assert!(!mgr.commit(&mut backend, 1, false));
+        assert_eq!(mgr.active_spec(), Some("Win+V"));
+        // Valid commit for req 2 succeeds and releases unused hook
+        assert!(mgr.commit(&mut backend, 2, false));
+        assert_eq!(mgr.active_spec(), Some("Ctrl+Shift+V"));
+        assert!(!backend.hook_installed);
+        assert!(backend.hook_main_key.is_none());
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
+    }
+
+    #[test]
+    fn emoji_hotkey_reload_does_not_touch_main_hotkey_and_checks_hook_errors() {
+        let mut backend = MockHotkeyBackend::default();
+        let mut mgr = MainHotkeyManager::default();
+
+        // Main is Alt+V (slot A), emoji initially off
+        mgr.register_initial(&mut backend, "Alt+V", false).unwrap();
+        let main_regs_before = backend
+            .register_calls
+            .iter()
+            .filter(|(id, _)| *id == HOTKEY_ID_MAIN_A || *id == HOTKEY_ID_MAIN_B)
+            .count();
+        let main_unregs_before = backend
+            .unregister_calls
+            .iter()
+            .filter(|id| **id == HOTKEY_ID_MAIN_A || **id == HOTKEY_ID_MAIN_B)
+            .count();
+
+        // Enable replace_win_emoji (Win+. & Win+;)
+        let needs_hook =
+            apply_emoji_hotkeys(&mut backend, "Alt+Period", true, mgr.main_needs_hook()).unwrap();
+        assert!(needs_hook);
+        assert!(backend.hook_installed);
+        assert!(backend.replace_win_emoji);
+
+        // Disable replace_win_emoji -> releases hook because main is Alt+V
+        let needs_hook =
+            apply_emoji_hotkeys(&mut backend, "Alt+Period", false, mgr.main_needs_hook()).unwrap();
+        assert!(!needs_hook);
+        assert!(!backend.hook_installed);
+        assert!(!backend.replace_win_emoji);
+
+        // Main hotkey MUST NOT have been unregistered or re-registered!
+        let main_regs_after = backend
+            .register_calls
+            .iter()
+            .filter(|(id, _)| *id == HOTKEY_ID_MAIN_A || *id == HOTKEY_ID_MAIN_B)
+            .count();
+        let main_unregs_after = backend
+            .unregister_calls
+            .iter()
+            .filter(|id| **id == HOTKEY_ID_MAIN_A || **id == HOTKEY_ID_MAIN_B)
+            .count();
+        assert_eq!(main_regs_before, main_regs_after);
+        assert_eq!(main_unregs_before, main_unregs_after);
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
+
+        // If SetWindowsHookExW fails when enabling Win+. & Win+;, report error cleanly
+        backend.fail_hook = Some(HotkeyError::from_hook_error_code(5));
+        let err =
+            apply_emoji_hotkeys(&mut backend, "Alt+Period", true, mgr.main_needs_hook()).unwrap_err();
+        assert_eq!(err.kind, HotkeyErrorKind::AccessDenied);
+        assert!(!backend.replace_win_emoji);
+        assert!(!backend.hook_installed);
     }
 }

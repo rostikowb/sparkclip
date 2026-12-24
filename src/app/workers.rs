@@ -10,7 +10,7 @@ use crate::updater::ReleaseInfo;
 use crate::win32::clipboard::{read_clipboard, ClipboardPayload};
 use crate::win32::service::{
     current_capture_epoch, current_history_gen, current_privacy_gen, is_recording_paused,
-    start_background_service, ServiceEvent, ServiceHandle,
+    start_background_service, HotkeyError, ServiceEvent, ServiceHandle,
 };
 use crate::AppWindow;
 use image::RgbaImage;
@@ -47,9 +47,33 @@ pub struct PasteFeedback {
     pub message: PasteMessage,
 }
 
+#[derive(Debug, Clone)]
+pub enum HotkeyUiEvent {
+    MainStaged {
+        req_id: u64,
+        hotkey: String,
+        previous: String,
+        result: Result<(), HotkeyError>,
+        restore_error: Option<HotkeyError>,
+    },
+    MainAborted {
+        req_id: u64,
+        previous: String,
+        restore_result: Result<(), HotkeyError>,
+    },
+    StartupFailed {
+        hotkey: String,
+        error: HotkeyError,
+    },
+    EmojiHookFailed {
+        error: HotkeyError,
+    },
+}
+
 pub type OcrMailbox = Arc<Mutex<VecDeque<(u64, Result<String, String>, String)>>>;
 pub type UpdateMailbox = Arc<Mutex<Option<(bool, Result<Option<ReleaseInfo>, String>)>>>;
 pub type PasteErrorMailbox = Arc<Mutex<VecDeque<PasteFeedback>>>;
+pub type HotkeyMailbox = Arc<Mutex<VecDeque<HotkeyUiEvent>>>;
 
 struct ImageJob {
     dib_bytes: Vec<u8>,
@@ -259,6 +283,7 @@ pub fn start_workers(
     db: Arc<Mutex<Database>>,
     policy: RuntimePolicy,
     lifecycle: ImageLifecycle,
+    hotkey_mailbox: HotkeyMailbox,
     weak_app: slint::Weak<AppWindow>,
 ) -> ServiceHandle {
     let img_tx = spawn_image_worker(
@@ -379,16 +404,21 @@ pub fn start_workers(
         },
     );
 
-    spawn_ui_bridge(ui_ev_rx, weak_app);
+    spawn_ui_bridge(ui_ev_rx, hotkey_mailbox, weak_app);
     service
 }
 
-fn spawn_ui_bridge(ui_ev_rx: mpsc::Receiver<ServiceEvent>, weak_app: slint::Weak<AppWindow>) {
+fn spawn_ui_bridge(
+    ui_ev_rx: mpsc::Receiver<ServiceEvent>,
+    hotkey_mailbox: HotkeyMailbox,
+    weak_app: slint::Weak<AppWindow>,
+) {
     std::thread::Builder::new()
         .name("sparkclip-ui-bridge".into())
         .spawn(move || {
             while let Ok(ev) = ui_ev_rx.recv() {
                 let weak = weak_app.clone();
+                let hk_box = Arc::clone(&hotkey_mailbox);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak.upgrade() {
                         match ev {
@@ -415,10 +445,49 @@ fn spawn_ui_bridge(ui_ev_rx: mpsc::Receiver<ServiceEvent>, weak_app: slint::Weak
                             ServiceEvent::OpenSettings => {
                                 app.invoke_section_changed("__open_settings".into());
                             }
-                            ServiceEvent::HotkeyRegisterFailed(hk) => {
-                                app.invoke_section_changed(
-                                    format!("__hotkey_failed:{hk}").into(),
-                                );
+                            ServiceEvent::MainHotkeyStaged {
+                                req_id,
+                                hotkey,
+                                previous,
+                                result,
+                                restore_error,
+                            } => {
+                                if let Ok(mut q) = hk_box.lock() {
+                                    q.push_back(HotkeyUiEvent::MainStaged {
+                                        req_id,
+                                        hotkey,
+                                        previous,
+                                        result,
+                                        restore_error,
+                                    });
+                                }
+                                app.invoke_section_changed("__hotkey_event".into());
+                            }
+                            ServiceEvent::MainHotkeyAborted {
+                                req_id,
+                                previous,
+                                restore_result,
+                            } => {
+                                if let Ok(mut q) = hk_box.lock() {
+                                    q.push_back(HotkeyUiEvent::MainAborted {
+                                        req_id,
+                                        previous,
+                                        restore_result,
+                                    });
+                                }
+                                app.invoke_section_changed("__hotkey_event".into());
+                            }
+                            ServiceEvent::StartupHotkeyFailed { hotkey, error } => {
+                                if let Ok(mut q) = hk_box.lock() {
+                                    q.push_back(HotkeyUiEvent::StartupFailed { hotkey, error });
+                                }
+                                app.invoke_section_changed("__hotkey_event".into());
+                            }
+                            ServiceEvent::EmojiHookFailed { error } => {
+                                if let Ok(mut q) = hk_box.lock() {
+                                    q.push_back(HotkeyUiEvent::EmojiHookFailed { error });
+                                }
+                                app.invoke_section_changed("__hotkey_event".into());
                             }
                             ServiceEvent::Quit => {
                                 let _ = slint::quit_event_loop();

@@ -3,7 +3,7 @@ use crate::app::format::{
     summary_row_height,
 };
 use crate::app::runtime_policy::RuntimePolicy;
-use crate::app::workers::{PasteErrorMailbox, PasteFeedback, PasteMessage};
+use crate::app::workers::{HotkeyUiEvent, PasteErrorMailbox, PasteFeedback, PasteMessage};
 use crate::config::{AccentMode, Config, ThemeMode};
 use crate::diagnostics;
 use crate::i18n::Language;
@@ -22,7 +22,8 @@ use crate::win32::clipboard::{
 use crate::win32::dcomp_backend;
 use crate::win32::paste::{capture_foreground_window, paste_into_window};
 use crate::win32::service::{
-    bump_history_gen, bump_privacy_gen, is_recording_paused, set_recording_paused, ServiceHandle,
+    bump_history_gen, bump_privacy_gen, is_recording_paused, set_recording_paused, HotkeyError,
+    HotkeyErrorKind, ServiceHandle,
 };
 use crate::win32::system::{
     is_running_elevated, is_window_elevated, read_reduce_motion, read_system_accent,
@@ -203,6 +204,47 @@ fn push_paste_feedback_if_current(
     });
 }
 
+pub const MAIN_HOTKEY_PRESETS: [&str; 4] = ["Win+V", "Alt+V", "Ctrl+Shift+V", "Ctrl+`"];
+
+pub fn is_valid_hotkey_preset(spec: &str) -> bool {
+    MAIN_HOTKEY_PRESETS.contains(&spec)
+}
+
+pub fn format_hotkey_error(lang: Language, hotkey: &str, err: &HotkeyError) -> String {
+    let text = lang.text();
+    let code = err
+        .win32_code
+        .map_or_else(|| "?".to_string(), |c| c.to_string());
+    match err.kind {
+        HotkeyErrorKind::AlreadyRegistered => {
+            crate::i18n::format(text.hotkey_in_use, &[("hotkey", &hotkey)])
+        }
+        HotkeyErrorKind::AccessDenied => crate::i18n::format(
+            text.hotkey_access_denied,
+            &[("hotkey", &hotkey), ("code", &code)],
+        ),
+        HotkeyErrorKind::HookInstallFailed => crate::i18n::format(
+            text.hotkey_hook_failed,
+            &[("hotkey", &hotkey), ("code", &code)],
+        ),
+        HotkeyErrorKind::InvalidHotkey => {
+            crate::i18n::format(text.hotkey_invalid, &[("hotkey", &hotkey)])
+        }
+        HotkeyErrorKind::Win32Error => crate::i18n::format(
+            text.hotkey_register_failed,
+            &[("hotkey", &hotkey), ("code", &code)],
+        ),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingHotkeyTx {
+    pub req_id: u64,
+    pub target: String,
+    pub previous: String,
+    pub awaiting_abort: bool,
+}
+
 pub struct Controller {
     pub config: Config,
     pub db: Arc<Mutex<Database>>,
@@ -237,10 +279,13 @@ pub struct Controller {
     pub draft_days: Option<u32>,
     pub ocr_seq: u64,
     pub paste_seq: Arc<AtomicU64>,
+    pub hotkey_tx_seq: u64,
+    pub pending_hotkey_tx: Option<PendingHotkeyTx>,
 
     pub notice_timer: Timer,
     pub focus_timer: Timer,
     pub trim_timer: Timer,
+    pub hotkey_timeout_timer: Timer,
 }
 
 impl Controller {
@@ -293,9 +338,12 @@ impl Controller {
             draft_days: None,
             ocr_seq: 0,
             paste_seq: Arc::new(AtomicU64::new(0)),
+            hotkey_tx_seq: 0,
+            pending_hotkey_tx: None,
             notice_timer: Timer::default(),
             focus_timer: Timer::default(),
             trim_timer: Timer::default(),
+            hotkey_timeout_timer: Timer::default(),
         }
     }
 
@@ -488,6 +536,168 @@ impl Controller {
         }
     }
 
+    fn arm_hotkey_tx_timeout(
+        &self,
+        req_id: u64,
+        weak: slint::Weak<AppWindow>,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        self.hotkey_timeout_timer.stop();
+        let ctrl_weak = Rc::downgrade(ctrl_rc);
+        self.hotkey_timeout_timer
+            .start(TimerMode::SingleShot, Duration::from_secs(5), move || {
+                if let (Some(app), Some(rc)) = (weak.upgrade(), ctrl_weak.upgrade()) {
+                    let mut c = rc.borrow_mut();
+                    if c.pending_hotkey_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.req_id == req_id)
+                    {
+                        let tx = c.pending_hotkey_tx.take().unwrap();
+                        app.set_hotkey_busy(false);
+                        c.service.abort_main_hotkey(req_id, &tx.previous);
+                        c.sync_settings_props_light(&app);
+                    }
+                }
+            });
+    }
+
+    pub fn start_main_hotkey_switch(
+        &mut self,
+        target: &str,
+        app: &AppWindow,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        if self.pending_hotkey_tx.is_some() {
+            return;
+        }
+        if !is_valid_hotkey_preset(target) || target == self.config.hotkey {
+            return;
+        }
+        let req_id = self.hotkey_tx_seq.wrapping_add(1).max(1);
+        self.hotkey_tx_seq = req_id;
+        let previous = self.config.hotkey.clone();
+        self.pending_hotkey_tx = Some(PendingHotkeyTx {
+            req_id,
+            target: target.to_string(),
+            previous: previous.clone(),
+            awaiting_abort: false,
+        });
+        app.set_hotkey_busy(true);
+        self.arm_hotkey_tx_timeout(req_id, app.as_weak(), ctrl_rc);
+        self.service.stage_main_hotkey(req_id, target, &previous);
+    }
+
+    pub fn handle_hotkey_ui_event(
+        &mut self,
+        ev: HotkeyUiEvent,
+        app: &AppWindow,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        match ev {
+            HotkeyUiEvent::MainStaged {
+                req_id,
+                hotkey,
+                previous,
+                result,
+                restore_error,
+            } => {
+                let matches = self.pending_hotkey_tx.as_ref().is_some_and(|tx| {
+                    tx.req_id == req_id && tx.target == hotkey && !tx.awaiting_abort
+                });
+                if !matches {
+                    if result.is_ok() {
+                        let current = self.config.hotkey.clone();
+                        self.service.abort_main_hotkey(req_id, &current);
+                    }
+                    return;
+                }
+                self.hotkey_timeout_timer.stop();
+                match result {
+                    Err(err) => {
+                        self.pending_hotkey_tx = None;
+                        app.set_hotkey_busy(false);
+                        self.sync_settings_props_light(app);
+                        let msg = if restore_error.is_some() {
+                            crate::i18n::format(
+                                self.config.lang.text().hotkey_restore_failed,
+                                &[("hotkey", &hotkey), ("previous", &previous)],
+                            )
+                        } else {
+                            format_hotkey_error(self.config.lang, &hotkey, &err)
+                        };
+                        self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
+                    }
+                    Ok(()) => {
+                        let mut candidate = self.config.clone();
+                        candidate.hotkey = hotkey;
+                        if Config::is_safe_mode() {
+                            candidate.needs_privacy_confirmation = true;
+                        }
+                        if candidate.save_explicit().is_ok() {
+                            self.config = candidate;
+                            self.pending_hotkey_tx = None;
+                            app.set_hotkey_busy(false);
+                            self.service.commit_main_hotkey(req_id);
+                            self.sync_settings_props_light(app);
+                        } else {
+                            if let Some(ref mut tx) = self.pending_hotkey_tx {
+                                tx.awaiting_abort = true;
+                            }
+                            self.arm_hotkey_tx_timeout(req_id, app.as_weak(), ctrl_rc);
+                            self.service.abort_main_hotkey(req_id, &previous);
+                        }
+                    }
+                }
+            }
+            HotkeyUiEvent::MainAborted {
+                req_id,
+                previous,
+                restore_result,
+            } => {
+                if self
+                    .pending_hotkey_tx
+                    .as_ref()
+                    .is_some_and(|tx| tx.req_id == req_id)
+                {
+                    self.hotkey_timeout_timer.stop();
+                    self.pending_hotkey_tx = None;
+                    app.set_hotkey_busy(false);
+                    self.sync_settings_props_light(app);
+                    let msg = match restore_result {
+                        Ok(()) => self.config.lang.text().settings_save_failed.to_string(),
+                        Err(_) => crate::i18n::format(
+                            self.config.lang.text().hotkey_save_restore_failed,
+                            &[("previous", &previous)],
+                        ),
+                    };
+                    self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
+                }
+            }
+            HotkeyUiEvent::StartupFailed { hotkey, error } => {
+                let msg = format_hotkey_error(self.config.lang, &hotkey, &error);
+                if self.popup_visible {
+                    self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
+                } else {
+                    self.service.show_tray_notice("SparkClip", &msg, true);
+                }
+            }
+            HotkeyUiEvent::EmojiHookFailed { error } => {
+                let code = error
+                    .win32_code
+                    .map_or_else(|| "?".to_string(), |c| c.to_string());
+                let msg = crate::i18n::format(
+                    self.config.lang.text().emoji_hook_failed,
+                    &[("code", &code)],
+                );
+                if self.popup_visible {
+                    self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
+                } else {
+                    self.service.show_tray_notice("SparkClip", &msg, true);
+                }
+            }
+        }
+    }
+
     pub fn sync_settings_props(&self, app: &AppWindow) {
         self.sync_settings_props_inner(app, true);
     }
@@ -498,6 +708,7 @@ impl Controller {
 
     fn sync_settings_props_inner(&self, app: &AppWindow, include_disk_size: bool) {
         app.set_pref_hotkey(self.config.hotkey.clone().into());
+        app.set_hotkey_busy(self.pending_hotkey_tx.is_some());
         app.set_pref_position(self.config.position.as_str().into());
         app.set_pref_startup(self.config.startup);
         app.set_pref_elevated_mode(self.config.elevated_mode);
@@ -1733,5 +1944,45 @@ mod tests {
         assert!(pending.is_none());
         assert!(lifecycle.protected_filenames().is_empty());
         assert_eq!(db.lock().unwrap().list_all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hotkey_preset_validation_and_error_formatting_cover_all_causes() {
+        for preset in ["Win+V", "Alt+V", "Ctrl+Shift+V", "Ctrl+`"] {
+            assert!(is_valid_hotkey_preset(preset));
+        }
+        assert!(!is_valid_hotkey_preset("Ctrl+Alt+X"));
+        assert!(!is_valid_hotkey_preset(""));
+
+        let in_use = format_hotkey_error(
+            Language::EN,
+            "Alt+V",
+            &HotkeyError::from_register_hotkey_code(1409),
+        );
+        assert!(in_use.contains("Alt+V"));
+
+        let denied = format_hotkey_error(
+            Language::EN,
+            "Ctrl+Shift+V",
+            &HotkeyError::from_register_hotkey_code(5),
+        );
+        assert!(denied.contains("Ctrl+Shift+V") && denied.contains('5'));
+
+        let hook_err = format_hotkey_error(
+            Language::EN,
+            "Win+V",
+            &HotkeyError::from_hook_error_code(1428),
+        );
+        assert!(hook_err.contains("Win+V") && hook_err.contains("1428"));
+
+        let other = format_hotkey_error(
+            Language::EN,
+            "Ctrl+`",
+            &HotkeyError::from_register_hotkey_code(87),
+        );
+        assert!(other.contains("Ctrl+`") && other.contains("87"));
+
+        let invalid = format_hotkey_error(Language::EN, "BadKey", &HotkeyError::invalid());
+        assert!(invalid.contains("BadKey"));
     }
 }

@@ -110,6 +110,190 @@ component CycleChip inherits Rectangle {
     }
 }
 
+struct HotkeyPresetOption {
+    value: string,
+    label: string,
+}
+
+component HotkeyPicker inherits Rectangle {
+    in property <string> current: "Win+V";
+    in property <bool> disabled: false;
+    in property <bool> focused: false;
+    callback take-focus();
+    in-out property <bool> expanded;
+    callback choose(string);
+
+    property <[HotkeyPresetOption]> presets: [
+        { value: "Win+V", label: "Win + V" },
+        { value: "Alt+V", label: "Alt + V" },
+        { value: "Ctrl+Shift+V", label: "Ctrl + Shift + V" },
+        { value: "Ctrl+`", label: "Ctrl + `" },
+    ];
+    property <int> cursor: 0;
+    property <length> row-height: 34px;
+
+    function current-index() -> int {
+        if root.current == "Win+V" { return 0; }
+        if root.current == "Alt+V" { return 1; }
+        if root.current == "Ctrl+Shift+V" { return 2; }
+        if root.current == "Ctrl+`" { return 3; }
+        return 0;
+    }
+
+    function display-label(raw: string) -> string {
+        if raw == "Win+V" { return "Win + V"; }
+        if raw == "Alt+V" { return "Alt + V"; }
+        if raw == "Ctrl+Shift+V" { return "Ctrl + Shift + V"; }
+        if raw == "Ctrl+`" { return "Ctrl + `"; }
+        return raw;
+    }
+
+    function toggle() {
+        if root.disabled {
+            root.expanded = false;
+            return;
+        }
+        if root.expanded {
+            root.expanded = false;
+        } else {
+            root.cursor = root.current-index();
+            root.expanded = true;
+        }
+    }
+
+    changed disabled => {
+        if root.disabled {
+            root.expanded = false;
+        }
+    }
+
+    function select(index: int) {
+        if root.disabled { return; }
+        root.expanded = false;
+        let val = root.presets[index].value;
+        if val != root.current {
+            root.choose(val);
+        }
+    }
+
+    public function handle-key(key: string) -> EventResult {
+        if root.disabled { return reject; }
+        if key == Key.Return || key == " " {
+            if root.expanded { root.select(root.cursor); }
+            else { root.toggle(); }
+        } else if key == Key.DownArrow || key == Key.UpArrow {
+            if !root.expanded { root.toggle(); }
+            else { root.cursor = clamp(root.cursor + (key == Key.DownArrow ? 1 : -1), 0, root.presets.length - 1); }
+        } else if root.expanded && key == Key.Home {
+            root.cursor = 0;
+        } else if root.expanded && key == Key.End {
+            root.cursor = root.presets.length - 1;
+        } else {
+            return reject;
+        }
+        return accept;
+    }
+
+    VerticalLayout {
+        SettingRow {
+            label: I18n.set-hotkey;
+            Rectangle {
+                width: 158px;
+                height: 32px;
+                y: (parent.height - self.height) / 2;
+                border-radius: Theme.radius-control;
+                border-width: Theme.hairline;
+                border-color: root.disabled ? Theme.border
+                    : (root.focused || root.expanded) ? Theme.accent
+                    : button.has-hover ? Theme.muted : Theme.border;
+                background: root.disabled ? Theme.control
+                    : button.pressed ? Theme.pressed
+                    : button.has-hover ? Theme.hover : Theme.control;
+                opacity: root.disabled ? 0.42 : 1.0;
+                animate background { duration: Theme.hover-time; }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    Text {
+                        text: root.display-label(root.current);
+                        horizontal-stretch: 1;
+                        font-family: Theme.ui-font;
+                        font-size: 13px;
+                        color: Theme.primary;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    Image {
+                        source: @image-url("../../assets/icons/down.svg");
+                        width: 13px;
+                        height: 13px;
+                        y: (parent.height - self.height) / 2;
+                        transform-rotation: root.expanded ? 180deg : 0deg;
+                        colorize: Theme.secondary;
+                    }
+                }
+                button := TouchArea {
+                    enabled: !root.disabled;
+                    mouse-cursor: root.disabled ? default : pointer;
+                    clicked => {
+                        root.take-focus();
+                        root.toggle();
+                    }
+                }
+            }
+        }
+
+        if root.expanded && !root.disabled: Rectangle {
+            height: root.presets.length * root.row-height + 8px;
+            border-radius: Theme.radius-row;
+            border-width: Theme.hairline;
+            border-color: Theme.border;
+            background: Theme.surface-inset;
+            for preset[index] in root.presets: Rectangle {
+                property <bool> selected: preset.value == root.current;
+                x: 4px;
+                y: 4px + index * root.row-height;
+                width: parent.width - 8px;
+                height: root.row-height;
+                border-radius: Theme.radius-control;
+                border-width: index == root.cursor ? Theme.hairline : 0px;
+                border-color: Theme.accent;
+                background: row.pressed ? Theme.pressed : row.has-hover ? Theme.hover
+                    : self.selected ? Theme.selected : transparent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    Image {
+                        source: @image-url("../../assets/icons/check.svg");
+                        width: Theme.icon-small;
+                        height: Theme.icon-small;
+                        y: (parent.height - self.height) / 2;
+                        opacity: preset.value == root.current ? 1 : 0;
+                        colorize: Theme.accent;
+                    }
+                    Text {
+                        text: preset.label;
+                        horizontal-stretch: 1;
+                        font-family: Theme.ui-font;
+                        font-size: Theme.control-text;
+                        color: Theme.primary;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+                row := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.select(index); }
+                }
+            }
+        }
+    }
+}
+
 component LanguagePicker inherits Rectangle {
     in property <bool> focused;
     callback take-focus();
@@ -268,8 +452,11 @@ component LanguagePicker inherits Rectangle {
 
 export component SettingsView inherits FocusScope {
     in property <string> pref-hotkey: "Win+V";
+    in property <bool> hotkey-busy: false;
+    in-out property <bool> hotkey-picker-open;
     in property <string> pref-position: "cursor";
     in-out property <bool> language-picker-open;
+    property <string> active-picker: "";
     in property <bool> pref-startup: false;
     in property <bool> pref-disable-win-clip: false;
     in property <bool> pref-replace-win-emoji: true;
@@ -292,7 +479,7 @@ export component SettingsView inherits FocusScope {
     in property <bool> has-crash-log: false;
 
     callback back();
-    callback cycle-hotkey();
+    callback set-hotkey(string);
     callback cycle-position();
     callback set-lang(string);
     callback toggle-startup();
@@ -314,11 +501,16 @@ export component SettingsView inherits FocusScope {
     callback report-bug();
     callback open-crash-log();
 
-    // The picker and its button can both be clipped as a long list opens or
-    // collapses. Own its focus outside the scrolling content so keys keep working.
+    // The pickers and their buttons can both be clipped as a list opens or
+    // collapses. Own focus outside the scrolling content so keys keep working.
     focus-on-click: false;
     key-pressed(ev) => {
-        if root.has-focus { return language-picker.handle-key(ev.text); }
+        if root.has-focus {
+            if root.active-picker == "hotkey" || root.hotkey-picker-open {
+                return hotkey-picker.handle-key(ev.text);
+            }
+            return language-picker.handle-key(ev.text);
+        }
         return reject;
     }
 
@@ -351,16 +543,17 @@ export component SettingsView inherits FocusScope {
                 vertical-alignment: center;
             }
 
-            SettingRow {
-                label: I18n.set-hotkey;
-                CycleChip {
-                    y: (parent.height - self.height) / 2;
-                    text: pref-hotkey == "Win+V" ? "Win + V"
-                        : pref-hotkey == "Alt+V" ? "Alt + V"
-                        : pref-hotkey == "Ctrl+`" ? "Ctrl + `"
-                        : pref-hotkey;
-                    clicked => { root.cycle-hotkey(); }
+            hotkey-picker := HotkeyPicker {
+                current: root.pref-hotkey;
+                disabled: root.hotkey-busy;
+                focused: root.has-focus && root.active-picker == "hotkey";
+                take-focus => {
+                    root.language-picker-open = false;
+                    root.active-picker = "hotkey";
+                    root.focus();
                 }
+                expanded <=> root.hotkey-picker-open;
+                choose(hk) => { root.set-hotkey(hk); }
             }
 
             SettingRow {
@@ -376,8 +569,12 @@ export component SettingsView inherits FocusScope {
             }
 
             language-picker := LanguagePicker {
-                focused: root.has-focus;
-                take-focus => { root.focus(); }
+                focused: root.has-focus && root.active-picker == "language";
+                take-focus => {
+                    root.hotkey-picker-open = false;
+                    root.active-picker = "language";
+                    root.focus();
+                }
                 expanded <=> root.language-picker-open;
                 scroll-y <=> settings-scroll.scroll-y;
                 viewport-height: settings-scroll.visible-height;

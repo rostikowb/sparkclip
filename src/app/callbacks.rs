@@ -1,5 +1,5 @@
 use crate::app::controller::{latest_current_paste_feedback, parse_context_clip_id, Controller};
-use crate::app::workers::{OcrMailbox, PasteErrorMailbox, UpdateMailbox};
+use crate::app::workers::{HotkeyMailbox, OcrMailbox, PasteErrorMailbox, UpdateMailbox};
 use crate::config::{AccentMode, Config, MaterialMode, ThemeMode, WindowPosition};
 use crate::diagnostics;
 use crate::i18n::Language;
@@ -35,6 +35,7 @@ pub fn register_all_callbacks(
     ocr_mailbox: OcrMailbox,
     update_mailbox: UpdateMailbox,
     paste_error_mailbox: PasteErrorMailbox,
+    hotkey_mailbox: HotkeyMailbox,
 ) -> UpdateTimers {
     register_window_and_section_callbacks(
         app,
@@ -42,6 +43,7 @@ pub fn register_all_callbacks(
         ocr_mailbox.clone(),
         update_mailbox.clone(),
         paste_error_mailbox,
+        hotkey_mailbox,
     );
     register_list_and_picker_callbacks(app, ctrl);
     register_clip_action_callbacks(app, ctrl);
@@ -57,6 +59,7 @@ fn register_window_and_section_callbacks(
     ocr_mailbox: OcrMailbox,
     update_mailbox: UpdateMailbox,
     paste_error_mailbox: PasteErrorMailbox,
+    hotkey_mailbox: HotkeyMailbox,
 ) {
     // Virtualized viewport scroll handler
     {
@@ -117,11 +120,15 @@ fn register_window_and_section_callbacks(
                     app.set_page("settings".into());
                     return;
                 }
-                _ if s.starts_with("__hotkey_failed:") => {
-                    let hk = &s["__hotkey_failed:".len()..];
+                "__hotkey_event" => {
+                    let drained: Vec<_> = hotkey_mailbox
+                        .lock()
+                        .map(|mut q| q.drain(..).collect())
+                        .unwrap_or_default();
                     let mut c = ctrl.borrow_mut();
-                    let msg = c.config.lang.text().hotkey_in_use.replace("{hotkey}", hk);
-                    c.show_notice(&app, &msg, true, false, app.as_weak(), &ctrl);
+                    for ev in drained {
+                        c.handle_hotkey_ui_event(ev, &app, &ctrl);
+                    }
                     return;
                 }
                 "__open_clear" => {
@@ -1102,24 +1109,10 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
     {
         let ctrl = Rc::clone(ctrl);
         let weak = app.as_weak();
-        app.on_cycle_hotkey(move || {
+        app.on_set_hotkey(move |preset| {
             let Some(app) = weak.upgrade() else { return };
-            let mut c = ctrl.borrow_mut();
-            if c.commit_config_change(&app, &ctrl, |cfg| {
-                cfg.hotkey = match cfg.hotkey.as_str() {
-                    "Win+V" => "Alt+V".into(),
-                    "Alt+V" => "Ctrl+Shift+V".into(),
-                    "Ctrl+Shift+V" => "Ctrl+`".into(),
-                    _ => "Win+V".into(),
-                };
-            }) {
-                c.service.reload_hotkeys(
-                    &c.config.hotkey,
-                    &c.config.emoji_hotkey,
-                    c.config.replace_win_emoji,
-                );
-                c.sync_settings_props(&app);
-            }
+            ctrl.borrow_mut()
+                .start_main_hotkey_switch(preset.as_str(), &app, &ctrl);
         });
     }
     {
@@ -1307,8 +1300,7 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
             if c.commit_config_change(&app, &ctrl, |cfg| {
                 cfg.replace_win_emoji = next;
             }) {
-                c.service.reload_hotkeys(
-                    &c.config.hotkey,
+                c.service.reload_emoji_hotkeys(
                     &c.config.emoji_hotkey,
                     c.config.replace_win_emoji,
                 );

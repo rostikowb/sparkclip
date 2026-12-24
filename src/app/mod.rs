@@ -8,7 +8,8 @@ use crate::app::callbacks::register_all_callbacks;
 use crate::app::controller::Controller;
 use crate::app::runtime_policy::RuntimePolicy;
 use crate::app::workers::{
-    spawn_search_norm_backfill_worker, start_workers, OcrMailbox, PasteErrorMailbox, UpdateMailbox,
+    spawn_search_norm_backfill_worker, start_workers, HotkeyMailbox, OcrMailbox,
+    PasteErrorMailbox, UpdateMailbox,
 };
 use crate::config::{Config, WindowPosition};
 use crate::i18n;
@@ -80,12 +81,14 @@ pub fn run_app(
     let ocr_mailbox: OcrMailbox = Arc::new(Mutex::new(VecDeque::new()));
     let update_mailbox: UpdateMailbox = Arc::new(Mutex::new(None));
     let paste_error_mailbox: PasteErrorMailbox = Arc::new(Mutex::new(VecDeque::new()));
+    let hotkey_mailbox: HotkeyMailbox = Arc::new(Mutex::new(VecDeque::new()));
 
     let service = start_workers(
         &config,
         Arc::clone(&db),
         policy.clone(),
         lifecycle.clone(),
+        Arc::clone(&hotkey_mailbox),
         app.as_weak(),
     );
 
@@ -125,6 +128,7 @@ pub fn run_app(
         ocr_mailbox,
         update_mailbox,
         paste_error_mailbox,
+        hotkey_mailbox,
     );
 
     // Run until explicit Tray -> Quit (never exits when popup is hidden!)

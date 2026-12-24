@@ -165,9 +165,14 @@ export component AppWindow inherits Window {
 
     // Settings & Updates state
     in property <string> pref-hotkey: "Win+V";
+    in property <bool> hotkey-busy: false;
+    property <bool> hotkey-picker-open;
     in property <string> pref-position: "cursor";
     property <bool> language-picker-open;
-    changed page => { root.language-picker-open = false; }
+    changed page => {
+        root.language-picker-open = false;
+        root.hotkey-picker-open = false;
+    }
     in property <bool> pref-startup: false;
     in property <bool> pref-disable-win-clip: false;
     in property <bool> pref-replace-win-emoji: true;
@@ -244,7 +249,7 @@ export component AppWindow inherits Window {
     callback dismiss-popup();
 
     // Settings callbacks
-    callback cycle-hotkey();
+    callback set-hotkey(string);
     callback cycle-position();
     callback set-lang(string);
     callback set-startup-toggle();
@@ -314,6 +319,8 @@ export component AppWindow inherits Window {
                     root.active-overlay = "";
                     root.context-clip-id = "";
                     root.focus-search();
+                } else if root.hotkey-picker-open {
+                    root.hotkey-picker-open = false;
                 } else if root.language-picker-open {
                     root.language-picker-open = false;
                 } else if root.page != "list" {
@@ -1244,6 +1251,8 @@ export component AppWindow inherits Window {
                 width: 100%;
                 height: 100%;
                 pref-hotkey: root.pref-hotkey;
+                hotkey-busy: root.hotkey-busy;
+                hotkey-picker-open <=> root.hotkey-picker-open;
                 pref-position: root.pref-position;
                 language-picker-open <=> root.language-picker-open;
                 pref-startup: root.pref-startup;
@@ -1268,7 +1277,7 @@ export component AppWindow inherits Window {
                 has-crash-log: root.has-crash-log;
 
                 back => { root.go-back(); }
-                cycle-hotkey => { root.cycle-hotkey(); }
+                set-hotkey(hk) => { root.set-hotkey(hk); }
                 cycle-position => { root.cycle-position(); }
                 set-lang(l) => { root.set-lang(l); }
                 toggle-startup => { root.set-startup-toggle(); }
