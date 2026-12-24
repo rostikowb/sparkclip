@@ -600,4 +600,14 @@ mod tests {
         assert!(search(EMOJI_GROUPS, "动物与自然").contains(&"🐼"));
         assert!(search(SYMBOL_GROUPS, "颜文字").contains(&"(≧▽≦)"));
     }
+
+    #[test]
+    fn turkish_and_azerbaijani_queries_match_dotted_i_glyphs() {
+        assert!(search(EMOJI_GROUPS, "inek").contains(&"🐮"));
+        assert!(search(EMOJI_GROUPS, "İnek").contains(&"🐮"));
+        assert!(search(EMOJI_GROUPS, "italya").contains(&"🇮🇹"));
+        assert!(search(EMOJI_GROUPS, "İtalya").contains(&"🇮🇹"));
+        assert!(search(EMOJI_GROUPS, "inək").contains(&"🐮"));
+        assert!(search(EMOJI_GROUPS, "İnək").contains(&"🐮"));
+    }
 }

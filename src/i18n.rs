@@ -63,10 +63,15 @@ impl Language {
     pub fn from_locale_tag(tag: &str) -> Self {
         let mut tag = tag.trim();
         let lower = tag.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant-tw" | "zh-hant-hk" | "zh-hant-mo"
-        ) && let Some(lang) = Self::lookup("zh-hant")
+        if (lower == "zh-tw"
+            || lower.starts_with("zh-tw-")
+            || lower == "zh-hk"
+            || lower.starts_with("zh-hk-")
+            || lower == "zh-mo"
+            || lower.starts_with("zh-mo-")
+            || lower == "zh-hant"
+            || lower.starts_with("zh-hant-"))
+            && let Some(lang) = Self::lookup("zh-hant")
         {
             return lang;
         }

@@ -1,9 +1,13 @@
 /// Apply the same case and apostrophe folding as the compiled catalog search labels.
+/// Also folds Turkish/Azerbaijani dotted/dotless I (`İ` -> `i`, stripping U+0307, and `ı` -> `i`)
+/// so queries like `inek`, `italya`, `inək`, and `ışık` match reliably regardless of case.
 pub fn normalize(text: &str) -> String {
     text.to_lowercase()
         .chars()
+        .filter(|&c| c != '\u{0307}')
         .map(|c| match c {
             '’' | '`' | 'ʼ' => '\'',
+            'ı' => 'i',
             _ => c,
         })
         .collect()
@@ -94,6 +98,14 @@ mod tests {
     fn matches_ukrainian_with_apostrophe_normalization() {
         let q = normalize("полум'я");
         assert!(match_score("🔥 Вогонь полум’я гаряче", &q).is_some());
+    }
+
+    #[test]
+    fn matches_turkish_and_azerbaijani_dotted_and_dotless_i() {
+        assert!(match_score("İnek", &normalize("inek")).is_some());
+        assert!(match_score("İtalya", &normalize("italya")).is_some());
+        assert!(match_score("İnək", &normalize("inək")).is_some());
+        assert!(match_score("Işık", &normalize("ışık")).is_some());
     }
 
     #[test]

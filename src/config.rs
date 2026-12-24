@@ -304,7 +304,26 @@ fn is_inno_bootstrap_table(table: &toml::Table) -> bool {
 fn is_exact_inno_bootstrap_table(table: &toml::Table) -> bool {
     table.len() == 2
         && table.get("startup").is_some_and(toml::Value::is_bool)
-        && matches!(table.get("lang").and_then(toml::Value::as_str), Some("en" | "uk" | "zh"))
+        && matches!(
+            table.get("lang").and_then(toml::Value::as_str),
+            Some(
+                "en" | "uk"
+                    | "zh"
+                    | "pl"
+                    | "de"
+                    | "es"
+                    | "fr"
+                    | "pt"
+                    | "it"
+                    | "ja"
+                    | "tr"
+                    | "cs"
+                    | "da"
+                    | "nl"
+                    | "fi"
+                    | "nb"
+            )
+        )
 }
 
 /// Safety-critical top, privacy/retention, and tail fields present in every full SparkClip
@@ -737,7 +756,10 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), raw);
         }
 
-        for code in ["en", "uk", "zh"] {
+        for code in [
+            "en", "uk", "zh", "pl", "de", "es", "fr", "pt", "it", "ja", "tr", "cs", "da", "nl",
+            "fi", "nb",
+        ] {
             let lang = Language::lookup(code).unwrap();
             let raw = format!("lang = \"{code}\"\r\nstartup = false\r\n");
             fs::write(&path, raw).unwrap();
@@ -822,6 +844,7 @@ mod tests {
         assert_eq!(Language::from_locale_tag("zh-TW").as_str(), "zh-hant");
         assert_eq!(Language::from_locale_tag("zh-HK").as_str(), "zh-hant");
         assert_eq!(Language::from_locale_tag("zh-Hant-TW").as_str(), "zh-hant");
+        assert_eq!(Language::from_locale_tag("zh-TW-x-test").as_str(), "zh-hant");
         assert_eq!(Language::from_locale_tag("nb-NO").as_str(), "nb");
         assert_eq!(Language::from_locale_tag("nn-NO").as_str(), "nb");
         assert_eq!(Language::from_locale_tag("ka-GE").as_str(), "ka");
