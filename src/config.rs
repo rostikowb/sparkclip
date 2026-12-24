@@ -818,8 +818,17 @@ mod tests {
 
     #[test]
     fn windows_locale_mapping() {
-        assert_eq!(Language::from_locale_tag("zh-CN").as_str().split('-').next(), Some("zh"));
-        assert_eq!(Language::from_locale_tag("en-US").as_str().split('-').next(), Some("en"));
+        assert_eq!(Language::from_locale_tag("zh-CN").as_str(), "zh");
+        assert_eq!(Language::from_locale_tag("zh-TW").as_str(), "zh-hant");
+        assert_eq!(Language::from_locale_tag("zh-HK").as_str(), "zh-hant");
+        assert_eq!(Language::from_locale_tag("zh-Hant-TW").as_str(), "zh-hant");
+        assert_eq!(Language::from_locale_tag("nb-NO").as_str(), "nb");
+        assert_eq!(Language::from_locale_tag("nn-NO").as_str(), "nb");
+        assert_eq!(Language::from_locale_tag("ka-GE").as_str(), "ka");
+        assert_eq!(Language::from_locale_tag("hy-AM").as_str(), "hy");
+        assert_eq!(Language::from_locale_tag("kk-KZ").as_str(), "kk");
+        assert_eq!(Language::from_locale_tag("az-Latn-AZ").as_str(), "az");
+        assert_eq!(Language::from_locale_tag("en-US").as_str(), "en");
         assert_eq!(Language::from_locale_tag("qzz-ZZ"), Language::EN);
         let detected = detect_system_language();
         assert!(Language::all().any(|lang| lang == detected));

@@ -58,15 +58,34 @@ impl Language {
 
     /// Try the most specific tag first, then remove whole subtags. In particular
     /// zh-Hans-CN can use zh-Hans or zh, but "ukrainian" never matches "uk".
+    /// Traditional Chinese regional tags (zh-TW, zh-HK, zh-MO) prefer zh-Hant when bundled,
+    /// and generic/Nynorsk Norwegian tags (no, nn) fall back to nb when bundled.
     pub fn from_locale_tag(tag: &str) -> Self {
         let mut tag = tag.trim();
+        let lower = tag.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant-tw" | "zh-hant-hk" | "zh-hant-mo"
+        ) && let Some(lang) = Self::lookup("zh-hant")
+        {
+            return lang;
+        }
         loop {
             if let Some(lang) = Self::lookup(tag) {
                 return lang;
             }
             match tag.rsplit_once('-') {
                 Some((parent, _)) => tag = parent,
-                None => return Self::EN,
+                None => {
+                    if (matches!(lower.as_str(), "no" | "nn")
+                        || lower.starts_with("no-")
+                        || lower.starts_with("nn-"))
+                        && let Some(lang) = Self::lookup("nb")
+                    {
+                        return lang;
+                    }
+                    return Self::EN;
+                }
             }
         }
     }
