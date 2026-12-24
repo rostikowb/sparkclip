@@ -45,29 +45,107 @@ UsePreviousLanguage=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
+Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
+Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "portuguese"; MessagesFile: "compiler:Languages\Portuguese.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 
 [CustomMessages]
 english.AutoStart=Start SparkClip automatically with Windows (recommended)
 ukrainian.AutoStart=Запускати SparkClip разом із Windows (рекомендовано)
 chinesesimplified.AutoStart=随 Windows 启动自动运行 SparkClip（推荐）
+polish.AutoStart=Uruchamiaj SparkClip automatycznie z systemem Windows (zalecane)
+german.AutoStart=SparkClip automatisch mit Windows starten (empfohlen)
+spanish.AutoStart=Iniciar SparkClip automáticamente con Windows (recomendado)
+french.AutoStart=Démarrer SparkClip automatiquement avec Windows (recommandé)
+portuguese.AutoStart=Iniciar o SparkClip automaticamente com o Windows (recomendado)
+brazilianportuguese.AutoStart=Iniciar o SparkClip automaticamente com o Windows (recomendado)
+italian.AutoStart=Avvia SparkClip automaticamente con Windows (consigliato)
+japanese.AutoStart=Windows 起動時に SparkClip を自動起動する（推奨）
+turkish.AutoStart=SparkClip'i Windows ile otomatik başlat (önerilen)
+
 english.ElevatedMode=Work in Administrator windows (intercept Win+V over Task Manager / Admin apps — asks UAC once)
 ukrainian.ElevatedMode=Працювати у вікнах Адміністратора (Win+V поверх Argus / Task Manager — разовий запит UAC)
 chinesesimplified.ElevatedMode=在管理员窗口中生效（可在任务管理器/管理员应用中拦截 Win+V — 仅需一次 UAC 授权）
+polish.ElevatedMode=Działaj w oknach administratora (przechwytuj Win+V nad Menedżerem zadań — jednorazowy monit UAC)
+german.ElevatedMode=In Administratorfenstern aktiv (Win+V über Task-Manager/Admin-Apps abfangen — einmalige UAC-Abfrage)
+spanish.ElevatedMode=Funcionar en ventanas de administrador (interceptar Win+V sobre Administrador de tareas — pide UAC una vez)
+french.ElevatedMode=Fonctionner dans les fenêtres administrateur (intercepter Win+V sur le Gestionnaire des tâches — une invite UAC)
+portuguese.ElevatedMode=Funcionar em janelas de administrador (intercetar Win+V sobre Gestor de Tarefas — pede UAC uma vez)
+brazilianportuguese.ElevatedMode=Funcionar em janelas de administrador (interceptar Win+V sobre Gerenciador de Tarefas — pede UAC uma vez)
+italian.ElevatedMode=Funziona nelle finestre amministratore (intercetta Win+V su Gestione attività — richiede UAC una volta)
+japanese.ElevatedMode=管理者ウィンドウで動作する（タスクマネージャー等で Win+V を有効化 — UAC を一度だけ要求）
+turkish.ElevatedMode=Yönetici pencerelerinde çalış (Görev Yöneticisi üzerinde Win+V yakala — tek seferlik UAC ister)
+
 english.DisableWinClip=Disable built-in Windows Win+V history (saves up to hundreds of MB of RAM)
 ukrainian.DisableWinClip=Вимкнути вбудовану історію Windows Win+V (економить до сотень МБ RAM)
 chinesesimplified.DisableWinClip=禁用 Windows 内置 Win+V 剪贴板历史（可节省高达数百 MB 内存）
+polish.DisableWinClip=Wyłącz wbudowaną historię Windows Win+V (oszczędza nawet setki MB RAM)
+german.DisableWinClip=Integrierten Windows-Verlauf Win+V deaktivieren (spart bis zu Hunderte MB RAM)
+spanish.DisableWinClip=Desactivar el historial integrado Win+V de Windows (ahorra hasta cientos de MB de RAM)
+french.DisableWinClip=Désactiver l'historique Win+V intégré de Windows (économise jusqu'à des centaines de Mo de RAM)
+portuguese.DisableWinClip=Desativar o histórico integrado Win+V do Windows (poupa até centenas de MB de RAM)
+brazilianportuguese.DisableWinClip=Desativar o histórico integrado Win+V do Windows (economiza até centenas de MB de RAM)
+italian.DisableWinClip=Disattiva la cronologia integrata Win+V di Windows (risparmia fino a centinaia di MB di RAM)
+japanese.DisableWinClip=Windows 標準の Win+V 履歴を無効化（最大数百 MB の RAM を節約）
+turkish.DisableWinClip=Yerleşik Windows Win+V geçmişini devre dışı bırak (yüzlerce MB'a kadar RAM tasarrufu sağlar)
+
 english.StartMenuIcon=Create a Start Menu shortcut
 ukrainian.StartMenuIcon=Створити ярлик у меню «Пуск»
 chinesesimplified.StartMenuIcon=创建「开始」菜单快捷方式
+polish.StartMenuIcon=Utwórz skrót w menu Start
+german.StartMenuIcon=Verknüpfung im Startmenü erstellen
+spanish.StartMenuIcon=Crear acceso directo en el menú Inicio
+french.StartMenuIcon=Créer un raccourci dans le menu Démarrer
+portuguese.StartMenuIcon=Criar atalho no menu Iniciar
+brazilianportuguese.StartMenuIcon=Criar atalho no menu Iniciar
+italian.StartMenuIcon=Crea collegamento nel menu Start
+japanese.StartMenuIcon=スタートメニューにショートカットを作成
+turkish.StartMenuIcon=Başlat menüsünde kısayol oluştur
+
 english.DesktopIcon=Create a Desktop shortcut
 ukrainian.DesktopIcon=Створити ярлик на робочому столі
 chinesesimplified.DesktopIcon=创建桌面快捷方式
+polish.DesktopIcon=Utwórz skrót na pulpicie
+german.DesktopIcon=Desktop-Verknüpfung erstellen
+spanish.DesktopIcon=Crear acceso directo en el escritorio
+french.DesktopIcon=Créer un raccourci sur le Bureau
+portuguese.DesktopIcon=Criar atalho no ambiente de trabalho
+brazilianportuguese.DesktopIcon=Criar atalho na área de trabalho
+italian.DesktopIcon=Crea collegamento sul desktop
+japanese.DesktopIcon=デスクトップにショートカットを作成
+turkish.DesktopIcon=Masaüstünde kısayol oluştur
+
 english.LaunchAfter=Launch SparkClip now
 ukrainian.LaunchAfter=Запустити SparkClip зараз
 chinesesimplified.LaunchAfter=立即启动 SparkClip
+polish.LaunchAfter=Uruchom SparkClip teraz
+german.LaunchAfter=SparkClip jetzt starten
+spanish.LaunchAfter=Iniciar SparkClip ahora
+french.LaunchAfter=Lancer SparkClip maintenant
+portuguese.LaunchAfter=Iniciar o SparkClip agora
+brazilianportuguese.LaunchAfter=Iniciar o SparkClip agora
+italian.LaunchAfter=Avvia SparkClip ora
+japanese.LaunchAfter=今すぐ SparkClip を起動
+turkish.LaunchAfter=SparkClip'i şimdi başlat
+
 english.DeleteUserData=Do you also want to remove your saved clipboard history and settings?
 ukrainian.DeleteUserData=Видалити також збережену історію буфера та налаштування?
 chinesesimplified.DeleteUserData=是否同时删除已保存的剪贴板历史记录和设置？
+polish.DeleteUserData=Czy chcesz również usunąć zapisaną historię schowka i ustawienia?
+german.DeleteUserData=Möchten Sie auch den gespeicherten Zwischenablageverlauf und die Einstellungen löschen?
+spanish.DeleteUserData=¿También deseas eliminar el historial del portapapeles y la configuración guardados?
+french.DeleteUserData=Voulez-vous également supprimer votre historique du presse-papiers et vos paramètres enregistrés ?
+portuguese.DeleteUserData=Pretende também remover o histórico da área de transferência e as definições guardadas?
+brazilianportuguese.DeleteUserData=Deseja também remover o histórico da área de transferência e as configurações salvas?
+italian.DeleteUserData=Vuoi eliminare anche la cronologia degli appunti e le impostazioni salvate?
+japanese.DeleteUserData=保存されたクリップボード履歴と設定も削除しますか？
+turkish.DeleteUserData=Kaydedilen pano geçmişini ve ayarları da silmek istiyor musunuz?
 
 [Tasks]
 Name: "autostart"; Description: "{cm:AutoStart}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -106,14 +184,17 @@ end;
 
 { English is also Setup's fallback. Unless /LANG was supplied, defer to the app
   on Windows UI languages not covered by [Languages]. The low 10 bits of a
-  LANGID identify the primary language (English, Ukrainian, Chinese). }
+  LANGID identify the primary language. }
 function IsEnglishFallback: Boolean;
 var
   PrimaryLanguage: Integer;
 begin
   PrimaryLanguage := GetUILanguage and $3FF;
   Result := (ExpandConstant('{param:LANG|}') = '') and
-    (PrimaryLanguage <> $09) and (PrimaryLanguage <> $22) and (PrimaryLanguage <> $04);
+    (PrimaryLanguage <> $09) and (PrimaryLanguage <> $22) and (PrimaryLanguage <> $04) and
+    (PrimaryLanguage <> $15) and (PrimaryLanguage <> $07) and (PrimaryLanguage <> $0A) and
+    (PrimaryLanguage <> $0C) and (PrimaryLanguage <> $16) and (PrimaryLanguage <> $10) and
+    (PrimaryLanguage <> $11) and (PrimaryLanguage <> $1F);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -146,6 +227,22 @@ begin
         LangCode := 'uk'
       else if ActiveLanguage = 'chinesesimplified' then
         LangCode := 'zh'
+      else if ActiveLanguage = 'polish' then
+        LangCode := 'pl'
+      else if ActiveLanguage = 'german' then
+        LangCode := 'de'
+      else if ActiveLanguage = 'spanish' then
+        LangCode := 'es'
+      else if ActiveLanguage = 'french' then
+        LangCode := 'fr'
+      else if (ActiveLanguage = 'portuguese') or (ActiveLanguage = 'brazilianportuguese') then
+        LangCode := 'pt'
+      else if ActiveLanguage = 'italian' then
+        LangCode := 'it'
+      else if ActiveLanguage = 'japanese' then
+        LangCode := 'ja'
+      else if ActiveLanguage = 'turkish' then
+        LangCode := 'tr'
       else if IsEnglishFallback then
         LangCode := ''
       else

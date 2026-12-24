@@ -4,8 +4,10 @@ All notable changes to **SparkClip** are documented in this file.
 
 ## [Unreleased]
 
-- Choose English, Ukrainian, or Simplified Chinese from a scrollable language list. Search emoji and symbols across languages without switching the interface.
-- Added automatic language selection on first launch, English fallback for unavailable translations, and language-specific plural forms. Contributors can add an app language with a single translation file.
+- **13 Bundled Languages:** Expanded SparkClip from 2 to **13 languages** — English (`en`), Українська (`uk`), Беларуская (`be`), Polski (`pl`), Deutsch (`de`), Español (`es`), Français (`fr`), Português (`pt`), Italiano (`it`), Türkçe (`tr`), 简体中文 (`zh`), 日本語 (`ja`), and 한국어 (`ko`) — with a scrollable language picker, CLDR plural rules, automatic first-launch Windows locale detection, multilingual emoji/symbol search, and localized Inno Setup wizard support.
+- **Move Item to Top After Use:** Added a 3-state **Move to top after use** setting (`Off` / `Unpinned` / `All`) covering paste and copy actions; defaults to `Unpinned` on fresh installs and `Off` on existing configs so muscle-memory `1–9` shortcuts stay intact.
+- **`` Ctrl+` `` Hotkey Preset & Conflict Notice:** Added `` Ctrl+` `` to the global shortcut cycle and show a localized notification if Windows reports a shortcut conflict.
+- **Single-File Community Translations:** Moved all translations into compile-time `locales/*.toml` catalogs with English fallback and automated completeness tests.
 - Fixed a case where a damaged installer configuration could enable clipboard capture and history cleanup instead of entering Safe Mode.
 
 ## [0.1.4] - 2026-12-23
