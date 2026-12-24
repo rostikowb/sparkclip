@@ -2,13 +2,21 @@
 
 All notable changes to **SparkClip** are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-24
 
-- **30 Bundled Languages:** Expanded SparkClip from 2 to **30 languages** — English (`en`), Українська (`uk`), Беларуская (`be`), Polski (`pl`), Čeština (`cs`), Deutsch (`de`), Nederlands (`nl`), Français (`fr`), Español (`es`), Português (`pt`), Italiano (`it`), Română (`ro`), Lietuvių (`lt`), Latviešu (`lv`), Eesti (`et`), Suomi (`fi`), Norsk (`nb`), Svenska (`sv`), Dansk (`da`), Türkçe (`tr`), Azərbaycanca (`az`), ქართული (`ka`), Հայերեն (`hy`), Қазақша (`kk`), 简体中文 (`zh`), 繁體中文 (`zh-Hant`), 日本語 (`ja`), 한국어 (`ko`), Tiếng Việt (`vi`), and Bahasa Indonesia (`id`) — with a scrollable language picker, CLDR plural rules, automatic first-launch Windows locale detection (including `zh-TW`/`zh-HK` → `zh-Hant` and `nn`/`no` → `nb`), multilingual emoji/symbol search, and localized Inno Setup wizard support.
-- **Move Item to Top After Use:** Added a 3-state **Move to top after use** setting (`Off` / `Unpinned` / `All`) covering paste and copy actions; defaults to `Unpinned` on fresh installs and `Off` on existing configs so muscle-memory `1–9` shortcuts stay intact.
-- **`` Ctrl+` `` Hotkey Preset & Conflict Notice:** Added `` Ctrl+` `` to the global shortcut cycle and show a localized notification if Windows reports a shortcut conflict.
-- **Single-File Community Translations:** Moved all translations into compile-time `locales/*.toml` catalogs with English fallback and automated completeness tests.
-- Fixed a case where a damaged installer configuration could enable clipboard capture and history cleanup instead of entering Safe Mode.
+### Highlights
+Major **multilingual & usability release**: **30 bundled languages** with CLDR plural rules and automatic Windows locale detection, **Move to top after use** history ordering, **`` Ctrl+` ``** shortcut preset with conflict alerts, and a single-file `locales/*.toml` translation architecture — still **~6 MB idle RAM** and **0% idle CPU**.
+
+### Localization & Internationalization
+- **30 Bundled Languages:** Expanded SparkClip from 2 to **30 languages** — English (`en`), Українська (`uk`), Беларуская (`be`), Polski (`pl`), Čeština (`cs`), Deutsch (`de`), Nederlands (`nl`), Français (`fr`), Español (`es`), Português (`pt`), Italiano (`it`), Română (`ro`), Lietuvių (`lt`), Latviešu (`lv`), Eesti (`et`), Suomi (`fi`), Norsk (`nb`), Svenska (`sv`), Dansk (`da`), Türkçe (`tr`), Azərbaycanca (`az`), ქართული (`ka`), Հայերեն (`hy`), Қазақша (`kk`), 简体中文 (`zh`), 繁體中文 (`zh-Hant`), 日本語 (`ja`), 한국어 (`ko`), Tiếng Việt (`vi`), and Bahasa Indonesia (`id`) — with a scrollable language picker, native Windows fonts, CLDR plural rules, multilingual emoji/symbol search across all 30 languages, and 16-language Inno Setup wizard support.
+- **Automatic First-Launch Locale Detection:** Automatically selects the user's Windows UI language on fresh install (including `zh-TW`/`zh-HK`/`zh-MO` → `zh-Hant` and `nn`/`no` → `nb`) without ever overriding existing settings.
+- **Single-File Community Translations:** Compiled `locales/*.toml` catalogs with English fallback and automated CI completeness validation — contributors can add a new language with a single TOML file.
+- **Turkish & Azerbaijani Search Folding:** Properly folds dotted/dotless I (`İ`/`ı` → `i`) across both the emoji catalog and SQLite deep search, with automatic background re-indexing on upgrade from `v0.1.4`.
+
+### Features & Fixes
+- **Move Item to Top After Use (#3, #4 — thanks @qiushui95):** Added a 3-state **Move to top after use** setting (`Off` / `Unpinned` / `All`) covering paste and copy actions; defaults to `Unpinned` on fresh installs and `Off` on existing configs so muscle-memory `1–9` shortcuts stay intact.
+- **`` Ctrl+` `` Hotkey Preset & Conflict Notice (#2 — thanks @qiushui95):** Added `` Ctrl+` `` to the global shortcut cycle and show a localized notification if Windows reports a shortcut conflict.
+- **Installer Bootstrap Hardening:** Fixed a case where a damaged installer configuration could enable clipboard capture and history cleanup instead of entering Safe Mode, and synced the canonical bootstrap allowlist with all 16 Inno Setup languages.
 
 ## [0.1.4] - 2026-12-23
 

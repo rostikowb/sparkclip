@@ -2,7 +2,7 @@
 ; Compiles cleanly on GitHub Actions windows-latest (`iscc /DAppVersion=0.1.0 installer/sparkclip.iss`).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.4"
+  #define AppVersion "0.2.0"
 #endif
 
 #define AppName "SparkClip"

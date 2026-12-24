@@ -160,7 +160,20 @@ impl Database {
                 [],
             )?;
         }
-        let _ = conn.pragma_update(None, "user_version", 2);
+        const CURRENT_SCHEMA_VERSION: i32 = 3;
+        let prev_version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if prev_version < CURRENT_SCHEMA_VERSION {
+            // v0.2.0 updated fuzzy::normalize() to fold Turkish/Azerbaijani İ (U+0307) and ı -> i.
+            // Reset stale pre-v0.2.0 search_norm values atomically so read-only search works
+            // immediately and the background migration worker re-populates them in batches.
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE clips SET search_norm = '' WHERE search_norm != ''",
+                [],
+            )?;
+            tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
 
         Ok(Self {
             conn,
@@ -1315,5 +1328,71 @@ mod tests {
         assert_eq!(after.text_content, before.text_content);
         assert_eq!(after.language, before.language);
         assert_eq!(after.byte_size, before.byte_size);
+    }
+
+    #[test]
+    fn reindexes_legacy_v014_search_norm_for_turkish_and_azerbaijani() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v014.db");
+        let img_dir = dir.path().join("img");
+
+        // Build a v0.1.4 schema (user_version = 2) with stale search_norm containing
+        // pre-v0.2.0 lowercase outputs ("i\u{0307}nek" and "işık") past 512 chars.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content_hash TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    text_content TEXT NOT NULL DEFAULT '',
+                    source_app TEXT NOT NULL DEFAULT '',
+                    language TEXT,
+                    image_path TEXT,
+                    thumb_path TEXT,
+                    image_width INTEGER NOT NULL DEFAULT 0,
+                    image_height INTEGER NOT NULL DEFAULT 0,
+                    byte_size INTEGER NOT NULL DEFAULT 0,
+                    file_dir TEXT,
+                    files_list TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    is_json INTEGER NOT NULL DEFAULT 0,
+                    search_norm TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            let long_tr = format!("{} İnek ve Işık", "kelime ".repeat(100));
+            // Simulate old v0.1.4 normalize() output (raw to_lowercase keeping U+0307 and ı)
+            let stale_norm = long_tr.to_lowercase();
+            assert!(stale_norm.contains('\u{0307}'));
+            conn.execute(
+                "INSERT INTO clips (content_hash, kind, text_content, source_app, byte_size, search_norm, created_at, updated_at)
+                 VALUES ('h_tr', 'text', ?1, 'Notepad', ?2, ?3, 100, 100)",
+                params![long_tr, long_tr.len() as i64, stale_norm],
+            )
+            .unwrap();
+        }
+
+        // Opening with v0.2.0 invalidates stale v0.1.4 search_norm & bumps user_version to 3
+        let db = Database::open(&db_path, &img_dir).unwrap();
+        let ver: i32 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 3);
+        assert!(db.has_pending_search_norm_backfill().unwrap());
+
+        // Immediate deep search works before backfill finishes
+        assert_eq!(db.search_deep_ids("inek").unwrap().len(), 1);
+        assert_eq!(db.search_deep_ids("ışık").unwrap().len(), 1);
+
+        // Background cursor backfill re-populates normalized text and search still matches
+        assert!(db.backfill_search_norm_batch(0, 25).unwrap().is_some());
+        assert!(!db.has_pending_search_norm_backfill().unwrap());
+        assert_eq!(db.search_deep_ids("inek").unwrap().len(), 1);
+        assert_eq!(db.search_deep_ids("ışık").unwrap().len(), 1);
     }
 }

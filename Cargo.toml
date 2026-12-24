@@ -1,6 +1,6 @@
 [package]
 name = "sparkclip"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Ultra-fast native Windows 11 clipboard, snippets, emoji & symbols manager built with Rust and Slint"
