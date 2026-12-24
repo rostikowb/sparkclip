@@ -40,6 +40,7 @@ component MenuRow inherits Rectangle {
             font-weight: checked ? Theme.medium : Theme.regular;
             color: danger ? Theme.danger : checked ? Theme.accent : Theme.primary;
             vertical-alignment: center;
+            overflow: elide;
         }
 
         if shortcut != "": Text {
@@ -140,6 +141,8 @@ export component MoreMenuOverlay inherits Rectangle {
         drop-shadow-blur: 18px;
         drop-shadow-offset-y: 6px;
         drop-shadow-color: #00000048;
+
+        TouchArea {} // block backdrop dismiss on status row / separators
 
         more-box := VerticalLayout {
             padding: 4px;

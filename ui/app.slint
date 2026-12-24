@@ -1341,10 +1341,10 @@ export component AppWindow inherits Window {
 
             // === FLOATING TOAST (when not on list page) ===
             if root.notice-visible && root.page != "list": Rectangle {
-                height: 36px;
-                width: toast-row.preferred-width + 24px;
+                width: min(toast-row.preferred-width, parent.width - 24px);
+                height: max(36px, toast-row.preferred-height);
                 x: (parent.width - self.width) / 2;
-                y: parent.height - 104px;
+                y: parent.height - self.height - 68px;
                 border-radius: 8px;
                 border-width: Theme.hairline;
                 border-color: Theme.border;
@@ -1356,24 +1356,30 @@ export component AppWindow inherits Window {
                 toast-row := HorizontalLayout {
                     padding-left: 12px;
                     padding-right: 12px;
+                    padding-top: 7px;
+                    padding-bottom: 7px;
                     spacing: 8px;
                     alignment: center;
 
-                    Image {
-                        source: root.notice-error
-                            ? @image-url("../assets/icons/close.svg")
-                            : @image-url("../assets/icons/check.svg");
-                        width: 16px;
-                        height: 16px;
-                        y: (parent.height - self.height) / 2;
-                        colorize: root.notice-error ? Theme.danger : Theme.success;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: root.notice-error
+                                ? @image-url("../assets/icons/close.svg")
+                                : @image-url("../assets/icons/check.svg");
+                            width: 16px;
+                            height: 16px;
+                            colorize: root.notice-error ? Theme.danger : Theme.success;
+                        }
                     }
                     Text {
+                        horizontal-stretch: 1;
                         text: root.notice-text;
                         font-family: Theme.ui-font;
                         font-size: 13px;
                         color: Theme.primary;
                         vertical-alignment: center;
+                        wrap: word-wrap;
                     }
                 }
             }

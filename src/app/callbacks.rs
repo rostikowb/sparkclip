@@ -1317,26 +1317,8 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
     }
     {
         let ctrl = Rc::clone(ctrl);
-        let weak = app.as_weak();
         app.on_toggle_replace_win_emoji(move || {
-            let Some(app) = weak.upgrade() else { return };
-            let mut c = ctrl.borrow_mut();
-            let next = !c.config.replace_win_emoji;
-            if c.commit_config_change(&app, &ctrl, |cfg| {
-                cfg.replace_win_emoji = next;
-            }) {
-                c.service.reload_emoji_hotkeys(
-                    &c.config.emoji_hotkey,
-                    c.config.replace_win_emoji,
-                );
-                let msg = if next {
-                    c.config.lang.text().emoji_hotkeys_enabled
-                } else {
-                    c.config.lang.text().emoji_hotkeys_restored
-                };
-                c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
-                c.sync_settings_props(&app);
-            }
+            ctrl.borrow_mut().start_emoji_hotkey_toggle();
         });
     }
     {

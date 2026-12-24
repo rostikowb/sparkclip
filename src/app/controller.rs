@@ -25,7 +25,7 @@ use crate::win32::dcomp_backend;
 use crate::win32::paste::{capture_foreground_window, paste_into_window};
 use crate::win32::service::{
     bump_history_gen, bump_privacy_gen, current_pause_snapshot, current_pause_state,
-    format_local_hhmm, is_recording_paused, mark_resume_capture_boundary, now_unix_secs,
+    format_local_hhmm, is_recording_paused, now_unix_secs, reconcile_pause_after_safe_mode_exit,
     set_pause_state, HotkeyError, HotkeyErrorKind, PauseChangeSource, ServiceHandle,
 };
 use crate::win32::system::{
@@ -257,6 +257,17 @@ pub fn format_hotkey_error(lang: Language, hotkey: &str, err: &HotkeyError) -> S
     }
 }
 
+pub fn safe_mode_confirm_notice(lang: Language, state: PauseState) -> String {
+    match state {
+        PauseState::Recording => lang.text().settings_confirmed.to_string(),
+        PauseState::Indefinite => lang.text().recording_paused.to_string(),
+        PauseState::Until(until) => {
+            let hhmm = format_local_hhmm(until);
+            crate::i18n::format(lang.text().recording_paused_until, &[("time", &hhmm)])
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingHotkeyTx {
     pub req_id: u64,
@@ -301,6 +312,9 @@ pub struct Controller {
     pub paste_seq: Arc<AtomicU64>,
     pub hotkey_tx_seq: u64,
     pub pending_hotkey_tx: Option<PendingHotkeyTx>,
+    pub main_hotkey_active: bool,
+    pub emoji_tx_seq: u64,
+    pub pending_emoji_tx: Option<(u64, bool)>,
 
     pub notice_timer: Timer,
     pub focus_timer: Timer,
@@ -360,6 +374,9 @@ impl Controller {
             paste_seq: Arc::new(AtomicU64::new(0)),
             hotkey_tx_seq: 0,
             pending_hotkey_tx: None,
+            main_hotkey_active: true,
+            emoji_tx_seq: 0,
+            pending_emoji_tx: None,
             notice_timer: Timer::default(),
             focus_timer: Timer::default(),
             trim_timer: Timer::default(),
@@ -574,8 +591,23 @@ impl Controller {
                     {
                         let tx = c.pending_hotkey_tx.take().unwrap();
                         app.set_hotkey_busy(false);
-                        c.service.abort_main_hotkey(req_id, &tx.previous);
+                        if !tx.awaiting_abort {
+                            c.service.abort_main_hotkey(req_id, &tx.previous);
+                        }
                         c.sync_settings_props_light(&app);
+                        let msg = if tx.awaiting_abort {
+                            c.config.lang.text().settings_save_failed.to_string()
+                        } else {
+                            format_hotkey_error(
+                                c.config.lang,
+                                &tx.target,
+                                &HotkeyError {
+                                    kind: HotkeyErrorKind::Win32Error,
+                                    win32_code: None,
+                                },
+                            )
+                        };
+                        c.show_notice(&app, &msg, true, false, app.as_weak(), &rc);
                     }
                 }
             });
@@ -590,7 +622,9 @@ impl Controller {
         if self.pending_hotkey_tx.is_some() {
             return;
         }
-        if !is_valid_hotkey_preset(target) || target == self.config.hotkey {
+        if !is_valid_hotkey_preset(target)
+            || (target == self.config.hotkey && self.main_hotkey_active)
+        {
             return;
         }
         let req_id = self.hotkey_tx_seq.wrapping_add(1).max(1);
@@ -605,6 +639,15 @@ impl Controller {
         app.set_hotkey_busy(true);
         self.arm_hotkey_tx_timeout(req_id, app.as_weak(), ctrl_rc);
         self.service.stage_main_hotkey(req_id, target, &previous);
+    }
+
+    pub fn start_emoji_hotkey_toggle(&mut self) {
+        let next = !self.config.replace_win_emoji;
+        let req_id = self.emoji_tx_seq.wrapping_add(1).max(1);
+        self.emoji_tx_seq = req_id;
+        self.pending_emoji_tx = Some((req_id, next));
+        self.service
+            .reload_emoji_hotkeys(req_id, &self.config.emoji_hotkey, next);
     }
 
     pub fn handle_hotkey_ui_event(
@@ -635,6 +678,7 @@ impl Controller {
                 match result {
                     Err(err) => {
                         self.pending_hotkey_tx = None;
+                        self.main_hotkey_active = restore_error.is_none();
                         app.set_hotkey_busy(false);
                         self.sync_settings_props_light(app);
                         let msg = if restore_error.is_some() {
@@ -656,6 +700,7 @@ impl Controller {
                         if candidate.save_explicit().is_ok() {
                             self.config = candidate;
                             self.pending_hotkey_tx = None;
+                            self.main_hotkey_active = true;
                             app.set_hotkey_busy(false);
                             self.service.commit_main_hotkey(req_id);
                             self.sync_settings_props_light(app);
@@ -681,6 +726,7 @@ impl Controller {
                 {
                     self.hotkey_timeout_timer.stop();
                     self.pending_hotkey_tx = None;
+                    self.main_hotkey_active = restore_result.is_ok();
                     app.set_hotkey_busy(false);
                     self.sync_settings_props_light(app);
                     let msg = match restore_result {
@@ -691,9 +737,22 @@ impl Controller {
                         ),
                     };
                     self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
+                } else if restore_result.is_err() {
+                    // Never silently drop a late restore failure after a timeout.
+                    self.main_hotkey_active = false;
+                    let msg = crate::i18n::format(
+                        self.config.lang.text().hotkey_save_restore_failed,
+                        &[("previous", &previous)],
+                    );
+                    if self.popup_visible {
+                        self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
+                    } else {
+                        self.service.show_tray_notice("SparkClip", &msg, true);
+                    }
                 }
             }
             HotkeyUiEvent::StartupFailed { hotkey, error } => {
+                self.main_hotkey_active = false;
                 let msg = format_hotkey_error(self.config.lang, &hotkey, &error);
                 if self.popup_visible {
                     self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
@@ -701,18 +760,64 @@ impl Controller {
                     self.service.show_tray_notice("SparkClip", &msg, true);
                 }
             }
-            HotkeyUiEvent::EmojiHookFailed { error } => {
-                let code = error
-                    .win32_code
-                    .map_or_else(|| "?".to_string(), |c| c.to_string());
-                let msg = crate::i18n::format(
-                    self.config.lang.text().emoji_hook_failed,
-                    &[("code", &code)],
-                );
-                if self.popup_visible {
-                    self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
-                } else {
-                    self.service.show_tray_notice("SparkClip", &msg, true);
+            HotkeyUiEvent::EmojiApplied {
+                req_id,
+                replace_win_emoji,
+                result,
+            } => {
+                if req_id == 0 {
+                    if let Err(error) = result {
+                        let code = error
+                            .win32_code
+                            .map_or_else(|| "?".to_string(), |c| c.to_string());
+                        let msg = crate::i18n::format(
+                            self.config.lang.text().emoji_hook_failed,
+                            &[("code", &code)],
+                        );
+                        if self.popup_visible {
+                            self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
+                        } else {
+                            self.service.show_tray_notice("SparkClip", &msg, true);
+                        }
+                    }
+                    return;
+                }
+                if self.pending_emoji_tx != Some((req_id, replace_win_emoji)) {
+                    return;
+                }
+                self.pending_emoji_tx = None;
+                match result {
+                    Ok(()) => {
+                        if self.commit_config_change(app, ctrl_rc, |cfg| {
+                            cfg.replace_win_emoji = replace_win_emoji;
+                        }) {
+                            let msg = if replace_win_emoji {
+                                self.config.lang.text().emoji_hotkeys_enabled
+                            } else {
+                                self.config.lang.text().emoji_hotkeys_restored
+                            };
+                            self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
+                            self.sync_settings_props_light(app);
+                        } else {
+                            // Config save failed: roll back Win32 emoji registration to persisted value.
+                            self.service.reload_emoji_hotkeys(
+                                0,
+                                &self.config.emoji_hotkey,
+                                self.config.replace_win_emoji,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        self.sync_settings_props_light(app);
+                        let code = error
+                            .win32_code
+                            .map_or_else(|| "?".to_string(), |c| c.to_string());
+                        let msg = crate::i18n::format(
+                            self.config.lang.text().emoji_hook_failed,
+                            &[("code", &code)],
+                        );
+                        self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
+                    }
                 }
             }
         }
@@ -944,6 +1049,9 @@ impl Controller {
             return;
         }
         match ev.source {
+            PauseChangeSource::ClockSync => {
+                // Local wall-clock / timezone changed: sync_pause_ui above already refreshed HH:MM.
+            }
             PauseChangeSource::TimerAutoResume => {
                 // Auto-resume quietly: persist without intrusive notification or Safe Mode overwrite.
                 self.config.set_persisted_pause_state(ev.state);
@@ -986,7 +1094,7 @@ impl Controller {
         if let Some(d) = self.draft_days {
             candidate.retention_days = d;
         }
-        let (resolved_pause, expired_while_safe) =
+        let (_, expired_while_safe) =
             resolve_startup_pause_state(current_pause_state(), now_unix_secs());
         if expired_while_safe {
             candidate.set_persisted_pause_state(PauseState::Recording);
@@ -1000,11 +1108,10 @@ impl Controller {
         self.draft_limit = None;
         self.draft_days = None;
 
-        // Preserve privacy boundary for anything copied while Safe Mode was active.
-        mark_resume_capture_boundary();
-        if expired_while_safe || resolved_pause != current_pause_state() {
-            set_pause_state(resolved_pause);
-        }
+        // Preserve privacy boundary for anything copied while Safe Mode was active,
+        // resolve any timed pause that expired during Safe Mode, and re-arm any still-future
+        // timed pause whose timer was cleared while Safe Mode was active.
+        let pause_effect = reconcile_pause_after_safe_mode_exit();
 
         let mut pruned = false;
         if let Ok(d) = self.db.lock() {
@@ -1032,8 +1139,8 @@ impl Controller {
         } else {
             self.sync_settings_props_light(app);
         }
-        let msg = self.config.lang.text().settings_confirmed;
-        self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
+        let msg = safe_mode_confirm_notice(self.config.lang, pause_effect.state);
+        self.show_notice(app, &msg, false, false, app.as_weak(), ctrl_rc);
     }
 
     pub fn clear_unpinned_items(
@@ -2117,5 +2224,21 @@ mod tests {
         assert!(saved_safe);
         assert!(saw_safe_flag);
         assert_eq!(cfg.persisted_pause_state(), PauseState::Indefinite);
+    }
+
+    #[test]
+    fn safe_mode_confirm_notice_matches_remaining_pause_state() {
+        let resumed = safe_mode_confirm_notice(Language::EN, PauseState::Recording);
+        assert_eq!(resumed, Language::EN.text().settings_confirmed);
+
+        let indef = safe_mode_confirm_notice(Language::EN, PauseState::Indefinite);
+        assert_eq!(indef, Language::EN.text().recording_paused);
+        assert_ne!(indef, Language::EN.text().settings_confirmed);
+
+        let until_ts = 1_700_000_000;
+        let expected_hhmm = format_local_hhmm(until_ts);
+        let timed = safe_mode_confirm_notice(Language::EN, PauseState::Until(until_ts));
+        assert!(timed.contains(&expected_hhmm), "got {timed:?}");
+        assert_ne!(timed, Language::EN.text().settings_confirmed);
     }
 }

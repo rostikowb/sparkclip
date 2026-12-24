@@ -65,8 +65,10 @@ pub enum HotkeyUiEvent {
         hotkey: String,
         error: HotkeyError,
     },
-    EmojiHookFailed {
-        error: HotkeyError,
+    EmojiApplied {
+        req_id: u64,
+        replace_win_emoji: bool,
+        result: Result<(), HotkeyError>,
     },
 }
 
@@ -495,9 +497,17 @@ fn spawn_ui_bridge(
                                 }
                                 app.invoke_section_changed("__hotkey_event".into());
                             }
-                            ServiceEvent::EmojiHookFailed { error } => {
+                            ServiceEvent::EmojiHotkeysApplied {
+                                req_id,
+                                replace_win_emoji,
+                                result,
+                            } => {
                                 if let Ok(mut q) = hk_box.lock() {
-                                    q.push_back(HotkeyUiEvent::EmojiHookFailed { error });
+                                    q.push_back(HotkeyUiEvent::EmojiApplied {
+                                        req_id,
+                                        replace_win_emoji,
+                                        result,
+                                    });
                                 }
                                 app.invoke_section_changed("__hotkey_event".into());
                             }

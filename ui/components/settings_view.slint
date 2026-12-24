@@ -170,10 +170,7 @@ component HotkeyPicker inherits Rectangle {
     function select(index: int) {
         if root.disabled { return; }
         root.expanded = false;
-        let val = root.presets[index].value;
-        if val != root.current {
-            root.choose(val);
-        }
+        root.choose(root.presets[index].value);
     }
 
     public function handle-key(key: string) -> EventResult {

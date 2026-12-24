@@ -81,6 +81,7 @@ const MAX_WIN32_TIMER_MS: u32 = 0x7FFF_FFFF;
 pub enum PauseChangeSource {
     Tray,
     TimerAutoResume,
+    ClockSync,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +261,40 @@ impl PauseStateMachine {
             TimerFireOutcome::AutoResumed { effect }
         }
     }
+
+    /// Reconciles pause state immediately upon exiting Safe Mode:
+    /// - If an independent timed pause expired while Safe Mode was active, transitions to `Recording`.
+    /// - If an independent timed pause is still in the future but had its timer cleared during Safe Mode,
+    ///   re-arms a fresh timer so it is never stuck paused forever.
+    /// - Leaves `Recording` and `Indefinite` intact.
+    pub fn reconcile_after_safe_mode_exit(&mut self, now_secs: i64) -> PauseTransitionEffect {
+        match self.state {
+            PauseState::Until(until) => {
+                if until <= now_secs {
+                    self.apply_transition(PauseState::Recording, now_secs)
+                } else if self.active_timer_id == 0 {
+                    self.apply_transition(PauseState::Until(until), now_secs)
+                } else {
+                    PauseTransitionEffect {
+                        state: self.state,
+                        seq: self.seq,
+                        kill_timer_id: None,
+                        arm_timer: None,
+                        transitioned_to_recording: false,
+                        changed: false,
+                    }
+                }
+            }
+            PauseState::Recording | PauseState::Indefinite => PauseTransitionEffect {
+                state: self.state,
+                seq: self.seq,
+                kill_timer_id: None,
+                arm_timer: None,
+                transitioned_to_recording: false,
+                changed: false,
+            },
+        }
+    }
 }
 
 pub fn now_unix_secs() -> i64 {
@@ -393,8 +428,10 @@ pub enum ServiceEvent {
         hotkey: String,
         error: HotkeyError,
     },
-    EmojiHookFailed {
-        error: HotkeyError,
+    EmojiHotkeysApplied {
+        req_id: u64,
+        replace_win_emoji: bool,
+        result: Result<(), HotkeyError>,
     },
     Quit,
 }
@@ -688,6 +725,7 @@ enum HotkeyCommand {
         previous_spec: String,
     },
     ReloadEmoji {
+        req_id: u64,
         emoji_spec: String,
         replace_win_emoji: bool,
     },
@@ -899,13 +937,17 @@ pub fn set_pause_state(target: PauseState) -> PauseTransitionEffect {
     effect
 }
 
-/// Marks the current clipboard sequence as a capture boundary and advances `CAPTURE_EPOCH`
-/// (used when exiting Safe Mode so nothing copied while Safe Mode was active can be recorded).
-pub fn mark_resume_capture_boundary() {
-    let _guard = PAUSE_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+/// Marks the current clipboard sequence as a capture boundary, advances `CAPTURE_EPOCH`,
+/// and reconciles any independent timed pause whose expiry passed or whose timer was cleared
+/// while Safe Mode was active.
+pub fn reconcile_pause_after_safe_mode_exit() -> PauseTransitionEffect {
+    let mut machine = PAUSE_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
     let seq = crate::win32::clipboard::current_clipboard_seq();
     crate::win32::clipboard::mark_capture_boundary(seq);
     CAPTURE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let effect = machine.reconcile_after_safe_mode_exit(now_unix_secs());
+    apply_effect_to_atomics(&effect);
+    effect
 }
 
 pub struct SingleInstanceGuard {
@@ -1023,8 +1065,9 @@ impl ServiceHandle {
         });
     }
 
-    pub fn reload_emoji_hotkeys(&self, emoji_key: &str, replace_win_emoji: bool) {
+    pub fn reload_emoji_hotkeys(&self, req_id: u64, emoji_key: &str, replace_win_emoji: bool) {
         self.post_hotkey_cmd(HotkeyCommand::ReloadEmoji {
+            req_id,
             emoji_spec: emoji_key.to_string(),
             replace_win_emoji,
         });
@@ -1174,7 +1217,11 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
     ) {
         Ok(needs) => needs,
         Err(error) => {
-            emit(ServiceEvent::EmojiHookFailed { error });
+            emit(ServiceEvent::EmojiHotkeysApplied {
+                req_id: 0,
+                replace_win_emoji: init_replace_win_emoji,
+                result: Err(error),
+            });
             false
         }
     };
@@ -1242,6 +1289,7 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
                         });
                     }
                     HotkeyCommand::ReloadEmoji {
+                        req_id,
                         emoji_spec,
                         replace_win_emoji,
                     } => {
@@ -1251,10 +1299,23 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
                             replace_win_emoji,
                             main_mgr.main_needs_hook(),
                         ) {
-                            Ok(needs) => emoji_needs_hook = needs,
+                            Ok(needs) => {
+                                emoji_needs_hook = needs;
+                                if req_id != 0 {
+                                    emit(ServiceEvent::EmojiHotkeysApplied {
+                                        req_id,
+                                        replace_win_emoji,
+                                        result: Ok(()),
+                                    });
+                                }
+                            }
                             Err(error) => {
                                 emoji_needs_hook = false;
-                                emit(ServiceEvent::EmojiHookFailed { error });
+                                emit(ServiceEvent::EmojiHotkeysApplied {
+                                    req_id,
+                                    replace_win_emoji,
+                                    result: Err(error),
+                                });
                             }
                         }
                     }
@@ -1636,6 +1697,12 @@ unsafe fn reconcile_win32_pause_after_clock_event(hwnd: HWND) {
                 WIN32_ARMED_TIMER_ID.store(new_timer_id, Ordering::SeqCst);
             }
             modify_tray_icon(hwnd);
+            let snap = current_pause_snapshot();
+            emit(ServiceEvent::PauseStateChanged {
+                state: snap.state,
+                seq: snap.seq,
+                source: PauseChangeSource::ClockSync,
+            });
         }
         TimerFireOutcome::AutoResumed { effect } => {
             let prev = WIN32_ARMED_TIMER_ID.swap(0, Ordering::SeqCst);
@@ -2438,5 +2505,94 @@ mod tests {
         assert_eq!(err.kind, HotkeyErrorKind::AccessDenied);
         assert!(!backend.replace_win_emoji);
         assert!(!backend.hook_installed);
+    }
+
+    #[test]
+    fn safe_mode_exit_rearms_unexpired_timed_pause_and_resumes_expired_timed_pause() {
+        let mut sm = PauseStateMachine::default();
+
+        // Case A: Unexpired timed pause whose timer fired early while Safe Mode was active
+        let e1 = sm.apply_transition(PauseState::Until(2000), 1000);
+        let (t1, _) = e1.arm_timer.expect("armed");
+        assert_eq!(
+            sm.handle_timer_fired(t1, 1500, true),
+            TimerFireOutcome::Ignored
+        );
+        assert_eq!(sm.snapshot().state, PauseState::Until(2000));
+        assert_eq!(sm.snapshot().active_timer_id, 0);
+
+        // Exiting Safe Mode at t=1600 MUST re-arm a fresh timer for the remaining 400s
+        let exit_unexpired = sm.reconcile_after_safe_mode_exit(1600);
+        assert_eq!(exit_unexpired.state, PauseState::Until(2000));
+        assert!(!exit_unexpired.transitioned_to_recording);
+        let (t2, delay2) = exit_unexpired
+            .arm_timer
+            .expect("must re-arm timer on Safe Mode exit so pause is not stuck forever");
+        assert_ne!(t2, t1);
+        assert_eq!(delay2, 400_000);
+        assert_eq!(sm.snapshot().active_timer_id, t2);
+
+        // Once t=2000 arrives with Safe Mode off, timer t2 auto-resumes cleanly
+        match sm.handle_timer_fired(t2, 2000, false) {
+            TimerFireOutcome::AutoResumed { effect } => {
+                assert_eq!(effect.state, PauseState::Recording);
+                assert!(effect.transitioned_to_recording);
+            }
+            other => panic!("expected AutoResumed after Safe Mode exit re-arm, got {other:?}"),
+        }
+
+        // Case B: Timed pause that expired while Safe Mode was active -> resumes on Safe Mode exit
+        let e2 = sm.apply_transition(PauseState::Until(3000), 2500);
+        let (t3, _) = e2.arm_timer.expect("armed");
+        assert_eq!(
+            sm.handle_timer_fired(t3, 3005, true),
+            TimerFireOutcome::Ignored
+        );
+        assert_eq!(sm.snapshot().state, PauseState::Until(3000));
+        let exit_expired = sm.reconcile_after_safe_mode_exit(3010);
+        assert_eq!(exit_expired.state, PauseState::Recording);
+        assert!(exit_expired.transitioned_to_recording);
+        assert!(exit_expired.arm_timer.is_none());
+
+        // Case C: Independent indefinite pause stays Indefinite across Safe Mode exit
+        sm.apply_transition(PauseState::Indefinite, 3100);
+        let exit_indef = sm.reconcile_after_safe_mode_exit(3200);
+        assert_eq!(exit_indef.state, PauseState::Indefinite);
+        assert!(!exit_indef.transitioned_to_recording);
+        assert!(exit_indef.arm_timer.is_none());
+    }
+
+    #[test]
+    fn global_safe_mode_exit_preserves_boundary_and_rearms_cleared_timer() {
+        let _lock = PAUSE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_pause_state(PauseState::Recording);
+
+        let future = now_unix_secs() + 120;
+        let eff = set_pause_state(PauseState::Until(future));
+        let (t1, _) = eff.arm_timer.expect("armed");
+
+        // Simulate early timer fire during Safe Mode clearing active_timer_id
+        {
+            let mut m = PAUSE_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                m.handle_timer_fired(t1, now_unix_secs(), true),
+                TimerFireOutcome::Ignored
+            );
+            assert_eq!(m.snapshot().active_timer_id, 0);
+        }
+
+        let e_before = current_capture_epoch();
+        let reconciled = reconcile_pause_after_safe_mode_exit();
+        assert_eq!(reconciled.state, PauseState::Until(future));
+        assert!(reconciled.arm_timer.is_some());
+        assert_ne!(current_pause_snapshot().active_timer_id, 0);
+        assert!(is_recording_paused());
+        assert!(current_capture_epoch() > e_before);
+        assert!(crate::win32::clipboard::is_current_clipboard_blocked_by_boundary());
+
+        // Clean up global pause state for subsequent tests
+        set_pause_state(PauseState::Recording);
     }
 }
