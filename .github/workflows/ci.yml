@@ -76,6 +76,14 @@ jobs:
           wix build -arch x64 -d "AppVersion=$ver.0" -d "ExePath=dist/sparkclip.exe" -d "RepoRoot=." -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext -o "dist/SparkClip-v$ver-x64.msi" "installer/wix/sparkclip.wxs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: VirusTotal security gate
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/check-virustotal.ps1 -Files "dist/SparkClip-v*-x64.msi,dist/sparkclip.exe,dist/SparkClip-Setup-v*.exe"
+
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
