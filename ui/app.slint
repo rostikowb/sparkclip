@@ -127,6 +127,8 @@ export component AppWindow inherits Window {
     in-out property <string> type-filter: "all";
     in-out property <int> selected-index: 0;
     in-out property <bool> paused: false;
+    in-out property <string> pause-banner-text: "";
+    in-out property <string> pause-until-label: "";
     in-out property <bool> safe-mode: false;
     in-out property <bool> pointer-active: true;
     in-out property <length> list-scroll-y: 0px;
@@ -239,7 +241,8 @@ export component AppWindow inherits Window {
     callback paste-edited(string);
     callback copy-edited(string);
     callback picker-category-clicked(int);
-    callback set-paused(bool);
+    callback pause-for(int);
+    callback resume-recording();
     callback confirm-safe-mode();
     callback confirm-clear-unpinned();
     callback open-settings();
@@ -787,7 +790,9 @@ export component AppWindow inherits Window {
 
                         Text {
                             horizontal-stretch: 1;
-                            text: root.safe-mode ? I18n.safe-mode-paused : I18n.recording-paused;
+                            text: root.safe-mode ? I18n.safe-mode-paused
+                                : root.pause-banner-text != "" ? root.pause-banner-text
+                                : I18n.recording-paused;
                             font-family: Theme.ui-font;
                             font-size: 13px;
                             color: Theme.warning;
@@ -818,7 +823,7 @@ export component AppWindow inherits Window {
                                     if root.safe-mode {
                                         root.confirm-safe-mode();
                                     } else {
-                                        root.set-paused(false);
+                                        root.resume-recording();
                                     }
                                 }
                             }
@@ -1389,10 +1394,16 @@ export component AppWindow inherits Window {
 
             if root.active-overlay == "more": MoreMenuOverlay {
                 paused: root.paused;
+                safe-mode: root.safe-mode;
+                pause-until-label: root.pause-until-label;
                 has-unpinned: root.has-unpinned;
-                set-paused(desired) => {
+                resume-recording => {
                     root.active-overlay = "";
-                    root.set-paused(desired);
+                    root.resume-recording();
+                }
+                pause-for(mins) => {
+                    root.active-overlay = "";
+                    root.pause-for(mins);
                 }
                 ask-clear => {
                     root.active-overlay = "confirm-clear";

@@ -1,6 +1,6 @@
 use crate::app::controller::{latest_current_paste_feedback, parse_context_clip_id, Controller};
-use crate::app::workers::{HotkeyMailbox, OcrMailbox, PasteErrorMailbox, UpdateMailbox};
-use crate::config::{AccentMode, Config, MaterialMode, ThemeMode, WindowPosition};
+use crate::app::workers::{HotkeyMailbox, OcrMailbox, PasteErrorMailbox, PauseMailbox, UpdateMailbox};
+use crate::config::{AccentMode, Config, MaterialMode, PauseState, ThemeMode, WindowPosition};
 use crate::diagnostics;
 use crate::i18n::Language;
 use crate::storage::classifier::ClipKind;
@@ -10,7 +10,10 @@ use crate::updater::{download_and_launch_update, fetch_latest_release};
 use crate::win32::clipboard::{current_clipboard_seq, write_text};
 use crate::win32::ocr::recognize_image_file;
 use crate::win32::save_dialog::save_png_dialog;
-use crate::win32::service::is_recording_paused;
+use crate::win32::service::{
+    is_recording_paused, now_unix_secs, PAUSE_DURATION_15M, PAUSE_DURATION_1H, PAUSE_DURATION_30M,
+    PAUSE_DURATION_5M,
+};
 use crate::win32::system::{
     is_elevated_task_enabled, is_registry_autostart_enabled, is_running_elevated,
     launch_elevated_self, open_in_explorer, open_shell_path, remove_elevated_task, set_autostart,
@@ -36,6 +39,7 @@ pub fn register_all_callbacks(
     update_mailbox: UpdateMailbox,
     paste_error_mailbox: PasteErrorMailbox,
     hotkey_mailbox: HotkeyMailbox,
+    pause_mailbox: PauseMailbox,
 ) -> UpdateTimers {
     register_window_and_section_callbacks(
         app,
@@ -44,6 +48,7 @@ pub fn register_all_callbacks(
         update_mailbox.clone(),
         paste_error_mailbox,
         hotkey_mailbox,
+        pause_mailbox,
     );
     register_list_and_picker_callbacks(app, ctrl);
     register_clip_action_callbacks(app, ctrl);
@@ -60,6 +65,7 @@ fn register_window_and_section_callbacks(
     update_mailbox: UpdateMailbox,
     paste_error_mailbox: PasteErrorMailbox,
     hotkey_mailbox: HotkeyMailbox,
+    pause_mailbox: PauseMailbox,
 ) {
     // Virtualized viewport scroll handler
     {
@@ -153,13 +159,15 @@ fn register_window_and_section_callbacks(
                     ctrl.borrow_mut().show_safe_mode_warning(&app, &ctrl);
                     return;
                 }
-                "__pause_on" | "__pause_off" => {
-                    // Single source of truth is the Win32 atomic; UI reflects current state.
-                    let actual = is_recording_paused();
+                "__pause_event" => {
+                    let drained: Vec<_> = pause_mailbox
+                        .lock()
+                        .map(|mut q| q.drain(..).collect())
+                        .unwrap_or_default();
                     let mut c = ctrl.borrow_mut();
-                    c.paused = actual;
-                    app.set_paused(actual);
-                    app.set_safe_mode(Config::is_safe_mode());
+                    for ev in drained {
+                        c.handle_pause_ui_event(ev, &app, &ctrl);
+                    }
                     return;
                 }
                 "__paste_error" => {
@@ -670,14 +678,31 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
         });
     }
 
-    // Explicit Pause / Resume recording (never confirms Safe Mode — R4-01, R4-05)
+    // Explicit Pause duration / Indefinite / Resume (never confirms Safe Mode — R4-01, R4-05)
     {
         let ctrl = Rc::clone(ctrl);
         let weak = app.as_weak();
-        app.on_set_paused(move |desired_paused| {
+        app.on_pause_for(move |minutes| {
+            let Some(app) = weak.upgrade() else { return };
+            let target = match minutes {
+                5 => PauseState::Until(now_unix_secs() + PAUSE_DURATION_5M),
+                15 => PauseState::Until(now_unix_secs() + PAUSE_DURATION_15M),
+                30 => PauseState::Until(now_unix_secs() + PAUSE_DURATION_30M),
+                60 => PauseState::Until(now_unix_secs() + PAUSE_DURATION_1H),
+                -1 => PauseState::Indefinite,
+                _ => return,
+            };
+            ctrl.borrow_mut()
+                .apply_user_pause_state(target, &app, &ctrl);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_resume_recording(move || {
             let Some(app) = weak.upgrade() else { return };
             ctrl.borrow_mut()
-                .set_pause_recording(desired_paused, &app, &ctrl);
+                .apply_user_pause_state(PauseState::Recording, &app, &ctrl);
         });
     }
 

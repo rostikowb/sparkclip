@@ -1,5 +1,5 @@
 use crate::app::runtime_policy::{RetentionPolicy, RuntimePolicy};
-use crate::config::Config;
+use crate::config::{Config, PauseState};
 use crate::i18n::Language;
 use crate::storage::db::Database;
 use crate::storage::image_lifecycle::ImageLifecycle;
@@ -10,7 +10,7 @@ use crate::updater::ReleaseInfo;
 use crate::win32::clipboard::{read_clipboard, ClipboardPayload};
 use crate::win32::service::{
     current_capture_epoch, current_history_gen, current_privacy_gen, is_recording_paused,
-    start_background_service, HotkeyError, ServiceEvent, ServiceHandle,
+    start_background_service, HotkeyError, PauseChangeSource, ServiceEvent, ServiceHandle,
 };
 use crate::AppWindow;
 use image::RgbaImage;
@@ -70,10 +70,18 @@ pub enum HotkeyUiEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PauseUiEvent {
+    pub state: PauseState,
+    pub seq: u64,
+    pub source: PauseChangeSource,
+}
+
 pub type OcrMailbox = Arc<Mutex<VecDeque<(u64, Result<String, String>, String)>>>;
 pub type UpdateMailbox = Arc<Mutex<Option<(bool, Result<Option<ReleaseInfo>, String>)>>>;
 pub type PasteErrorMailbox = Arc<Mutex<VecDeque<PasteFeedback>>>;
 pub type HotkeyMailbox = Arc<Mutex<VecDeque<HotkeyUiEvent>>>;
+pub type PauseMailbox = Arc<Mutex<VecDeque<PauseUiEvent>>>;
 
 struct ImageJob {
     dib_bytes: Vec<u8>,
@@ -284,6 +292,7 @@ pub fn start_workers(
     policy: RuntimePolicy,
     lifecycle: ImageLifecycle,
     hotkey_mailbox: HotkeyMailbox,
+    pause_mailbox: PauseMailbox,
     weak_app: slint::Weak<AppWindow>,
 ) -> ServiceHandle {
     let img_tx = spawn_image_worker(
@@ -404,13 +413,14 @@ pub fn start_workers(
         },
     );
 
-    spawn_ui_bridge(ui_ev_rx, hotkey_mailbox, weak_app);
+    spawn_ui_bridge(ui_ev_rx, hotkey_mailbox, pause_mailbox, weak_app);
     service
 }
 
 fn spawn_ui_bridge(
     ui_ev_rx: mpsc::Receiver<ServiceEvent>,
     hotkey_mailbox: HotkeyMailbox,
+    pause_mailbox: PauseMailbox,
     weak_app: slint::Weak<AppWindow>,
 ) {
     std::thread::Builder::new()
@@ -419,6 +429,7 @@ fn spawn_ui_bridge(
             while let Ok(ev) = ui_ev_rx.recv() {
                 let weak = weak_app.clone();
                 let hk_box = Arc::clone(&hotkey_mailbox);
+                let pause_box = Arc::clone(&pause_mailbox);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak.upgrade() {
                         match ev {
@@ -434,10 +445,11 @@ fn spawn_ui_bridge(
                             ServiceEvent::ShowSafeModeWarning => {
                                 app.invoke_section_changed("__show_safe_mode_warning".into());
                             }
-                            ServiceEvent::PausedChanged(paused) => {
-                                app.invoke_section_changed(
-                                    if paused { "__pause_on" } else { "__pause_off" }.into(),
-                                );
+                            ServiceEvent::PauseStateChanged { state, seq, source } => {
+                                if let Ok(mut q) = pause_box.lock() {
+                                    q.push_back(PauseUiEvent { state, seq, source });
+                                }
+                                app.invoke_section_changed("__pause_event".into());
                             }
                             ServiceEvent::ClearUnpinned => {
                                 app.invoke_section_changed("__open_clear".into());

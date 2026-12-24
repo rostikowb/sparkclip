@@ -109,8 +109,12 @@ export component FilterMenuOverlay inherits Rectangle {
 
 export component MoreMenuOverlay inherits Rectangle {
     in property <bool> paused: false;
+    in property <bool> safe-mode: false;
+    in property <string> pause-until-label: "";
     in property <bool> has-unpinned: true;
-    callback set-paused(bool);
+    property <bool> pause-expanded: false;
+    callback resume-recording();
+    callback pause-for(int);
     callback ask-clear();
     callback open-shortcuts();
     callback open-settings();
@@ -127,7 +131,7 @@ export component MoreMenuOverlay inherits Rectangle {
     Rectangle {
         x: parent.width - self.width - 12px;
         y: parent.height - self.height - 48px;
-        width: 224px;
+        width: 236px;
         height: more-box.preferred-height + 8px;
         border-radius: 9px;
         border-width: Theme.hairline;
@@ -141,11 +145,133 @@ export component MoreMenuOverlay inherits Rectangle {
             padding: 4px;
             spacing: 1px;
 
-            MenuRow {
-                icon: paused ? @image-url("../../assets/icons/play.svg") : @image-url("../../assets/icons/pause.svg");
-                label: paused ? I18n.resume-recording : I18n.pause-recording;
-                clicked => { root.set-paused(!root.paused); }
+            if root.paused || root.safe-mode: MenuRow {
+                icon: @image-url("../../assets/icons/play.svg");
+                label: I18n.resume-recording;
+                clicked => { root.resume-recording(); }
             }
+
+            if root.paused && !root.safe-mode && root.pause-until-label != "": Rectangle {
+                height: 28px;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+
+                    Image {
+                        source: @image-url("../../assets/icons/clock.svg");
+                        width: 14px;
+                        height: 14px;
+                        y: (parent.height - self.height) / 2;
+                        colorize: Theme.warning;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.pause-until-label;
+                        font-family: Theme.ui-font;
+                        font-size: 12px;
+                        color: Theme.warning;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            if !root.safe-mode: Rectangle {
+                height: 34px;
+                border-radius: Theme.radius-control;
+                background: pause-ta.pressed ? Theme.pressed
+                    : pause-ta.has-hover ? Theme.hover
+                    : root.pause-expanded ? Theme.selected : transparent;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 10px;
+
+                    Image {
+                        source: @image-url("../../assets/icons/pause.svg");
+                        width: 16px;
+                        height: 16px;
+                        y: (parent.height - self.height) / 2;
+                        colorize: root.pause-expanded ? Theme.accent : Theme.secondary;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: I18n.pause-recording;
+                        font-family: Theme.ui-font;
+                        font-size: 13px;
+                        font-weight: root.pause-expanded ? Theme.medium : Theme.regular;
+                        color: root.pause-expanded ? Theme.accent : Theme.primary;
+                        vertical-alignment: center;
+                    }
+
+                    Image {
+                        source: @image-url("../../assets/icons/down.svg");
+                        width: 13px;
+                        height: 13px;
+                        y: (parent.height - self.height) / 2;
+                        transform-rotation: root.pause-expanded ? 0deg : -90deg;
+                        colorize: root.pause-expanded ? Theme.accent : Theme.secondary;
+                    }
+                }
+
+                pause-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.pause-expanded = !root.pause-expanded; }
+                }
+            }
+
+            if root.pause-expanded && !root.safe-mode: Rectangle {
+                border-radius: Theme.radius-control;
+                border-width: Theme.hairline;
+                border-color: Theme.border;
+                background: Theme.surface-inset;
+
+                VerticalLayout {
+                    padding: 3px;
+                    spacing: 1px;
+
+                    MenuRow {
+                        icon: @image-url("../../assets/icons/clock.svg");
+                        label: I18n.pause-5m;
+                        clicked => { root.pause-for(5); }
+                    }
+                    MenuRow {
+                        icon: @image-url("../../assets/icons/clock.svg");
+                        label: I18n.pause-15m;
+                        clicked => { root.pause-for(15); }
+                    }
+                    MenuRow {
+                        icon: @image-url("../../assets/icons/clock.svg");
+                        label: I18n.pause-30m;
+                        clicked => { root.pause-for(30); }
+                    }
+                    MenuRow {
+                        icon: @image-url("../../assets/icons/clock.svg");
+                        label: I18n.pause-1h;
+                        clicked => { root.pause-for(60); }
+                    }
+                    Rectangle {
+                        height: 7px;
+                        Rectangle {
+                            x: 6px;
+                            y: 3px;
+                            width: parent.width - 12px;
+                            height: 1px;
+                            background: Theme.border;
+                        }
+                    }
+                    MenuRow {
+                        icon: @image-url("../../assets/icons/pause.svg");
+                        label: I18n.pause-indefinite;
+                        clicked => { root.pause-for(-1); }
+                    }
+                }
+            }
+
             MenuRow {
                 icon: @image-url("../../assets/icons/clear.svg");
                 label: I18n.clear-unpinned-ellipsis;

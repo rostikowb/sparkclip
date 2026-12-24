@@ -9,13 +9,13 @@ use crate::app::controller::Controller;
 use crate::app::runtime_policy::RuntimePolicy;
 use crate::app::workers::{
     spawn_search_norm_backfill_worker, start_workers, HotkeyMailbox, OcrMailbox,
-    PasteErrorMailbox, UpdateMailbox,
+    PasteErrorMailbox, PauseMailbox, UpdateMailbox,
 };
-use crate::config::{Config, WindowPosition};
+use crate::config::{resolve_startup_pause_state, Config, PauseState, WindowPosition};
 use crate::i18n;
 use crate::storage::db::Database;
 use crate::storage::image_lifecycle::ImageLifecycle;
-use crate::win32::service::set_recording_paused;
+use crate::win32::service::{now_unix_secs, set_pause_state};
 use crate::win32::system::{
     is_autostart_enabled, is_running_elevated, is_windows_clipboard_history_disabled,
     show_fatal_error_dialog,
@@ -40,10 +40,18 @@ pub fn run_app(
     config.startup = is_autostart_enabled() || config.elevated_mode;
     config.disable_win_clipboard = is_windows_clipboard_history_disabled();
 
-    // R3-01: In Safe Mode, pause clipboard capture until user explicitly confirms privacy settings.
-    if safe_mode {
-        set_recording_paused(true);
+    // Evaluate persisted pause state across restart (Recording / Indefinite / Until(ts)).
+    // Safe Mode remains an independent higher-priority protective state via Config::is_safe_mode()
+    // and RuntimePolicy::capture_allowed = false.
+    let (startup_pause, expired_on_startup) =
+        resolve_startup_pause_state(config.persisted_pause_state(), now_unix_secs());
+    if expired_on_startup {
+        config.set_persisted_pause_state(PauseState::Recording);
+        if !safe_mode {
+            let _ = config.save_implicit();
+        }
     }
+    set_pause_state(startup_pause);
 
     let db_path = Config::db_path();
     let images_dir = Config::images_dir();
@@ -82,6 +90,7 @@ pub fn run_app(
     let update_mailbox: UpdateMailbox = Arc::new(Mutex::new(None));
     let paste_error_mailbox: PasteErrorMailbox = Arc::new(Mutex::new(VecDeque::new()));
     let hotkey_mailbox: HotkeyMailbox = Arc::new(Mutex::new(VecDeque::new()));
+    let pause_mailbox: PauseMailbox = Arc::new(Mutex::new(VecDeque::new()));
 
     let service = start_workers(
         &config,
@@ -89,6 +98,7 @@ pub fn run_app(
         policy.clone(),
         lifecycle.clone(),
         Arc::clone(&hotkey_mailbox),
+        Arc::clone(&pause_mailbox),
         app.as_weak(),
     );
 
@@ -129,6 +139,7 @@ pub fn run_app(
         update_mailbox,
         paste_error_mailbox,
         hotkey_mailbox,
+        pause_mailbox,
     );
 
     // Run until explicit Tray -> Quit (never exits when popup is hidden!)

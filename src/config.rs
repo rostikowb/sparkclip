@@ -174,6 +174,45 @@ impl MoveToTopMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PauseMode {
+    #[default]
+    Recording,
+    Indefinite,
+    Until,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PauseState {
+    #[default]
+    Recording,
+    Indefinite,
+    Until(i64),
+}
+
+impl PauseState {
+    pub fn is_paused(self) -> bool {
+        !matches!(self, Self::Recording)
+    }
+}
+
+/// Evaluates a persisted `PauseState` against the current wall-clock Unix timestamp on startup.
+/// Returns `(effective_state, expired_on_startup)`.
+pub fn resolve_startup_pause_state(persisted: PauseState, now_secs: i64) -> (PauseState, bool) {
+    match persisted {
+        PauseState::Recording => (PauseState::Recording, false),
+        PauseState::Indefinite => (PauseState::Indefinite, false),
+        PauseState::Until(until) => {
+            if until > now_secs {
+                (PauseState::Until(until), false)
+            } else {
+                (PauseState::Recording, true)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -200,6 +239,10 @@ pub struct Config {
     pub move_to_top_on_use: MoveToTopMode,
     pub ignore_passwords: bool,
     pub excluded_apps: Vec<String>,
+    #[serde(default)]
+    pub pause_mode: PauseMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_until: Option<i64>,
     pub recent_emoji: Vec<String>,
     pub recent_symbols: Vec<String>,
     pub check_updates: bool,
@@ -232,6 +275,8 @@ impl Default for Config {
                 "Bitwarden.exe".to_string(),
                 "KeePass.exe".to_string(),
             ],
+            pause_mode: PauseMode::Recording,
+            pause_until: None,
             recent_emoji: vec![
                 "🔥", "❤️", "👍", "😂", "✨", "🙌", "🚀", "😊",
             ]
@@ -531,6 +576,35 @@ impl Config {
         self.needs_privacy_confirmation = false;
         CONFIG_SAFE_MODE.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn persisted_pause_state(&self) -> PauseState {
+        match self.pause_mode {
+            PauseMode::Recording => PauseState::Recording,
+            PauseMode::Indefinite => PauseState::Indefinite,
+            PauseMode::Until => match self.pause_until {
+                Some(ts) if ts > 0 => PauseState::Until(ts),
+                // Fail closed: malformed "until" without a valid timestamp stays paused indefinitely.
+                _ => PauseState::Indefinite,
+            },
+        }
+    }
+
+    pub fn set_persisted_pause_state(&mut self, state: PauseState) {
+        match state {
+            PauseState::Recording => {
+                self.pause_mode = PauseMode::Recording;
+                self.pause_until = None;
+            }
+            PauseState::Indefinite => {
+                self.pause_mode = PauseMode::Indefinite;
+                self.pause_until = None;
+            }
+            PauseState::Until(ts) => {
+                self.pause_mode = PauseMode::Until;
+                self.pause_until = Some(ts);
+            }
+        }
     }
 
     pub fn push_recent_emoji(&mut self, glyph: &str) {
@@ -985,5 +1059,77 @@ mod tests {
             assert!(corrupt.corrupted);
             assert_eq!(corrupt.config.move_to_top_on_use, MoveToTopMode::Off);
         }
+    }
+
+    #[test]
+    fn pause_state_persists_all_three_states_and_resolves_expiry_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let db_path = dir.path().join("history.db");
+        fs::write(&db_path, b"sqlite").unwrap();
+
+        // 1. Recording
+        let mut cfg = Config::default();
+        cfg.set_persisted_pause_state(PauseState::Recording);
+        cfg.save_to(&cfg_path).unwrap();
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw.contains("pause_mode = \"recording\""));
+        assert!(!raw.contains("pause_until"));
+        let loaded = Config::load_checked_from(&cfg_path, Some(&db_path));
+        assert!(!loaded.corrupted);
+        assert_eq!(loaded.config.persisted_pause_state(), PauseState::Recording);
+
+        // 2. Paused indefinitely
+        cfg.set_persisted_pause_state(PauseState::Indefinite);
+        cfg.save_to(&cfg_path).unwrap();
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw.contains("pause_mode = \"indefinite\""));
+        assert!(!raw.contains("pause_until"));
+        let loaded = Config::load_checked_from(&cfg_path, Some(&db_path));
+        assert!(!loaded.corrupted);
+        assert_eq!(loaded.config.persisted_pause_state(), PauseState::Indefinite);
+
+        // 3. Paused until timestamp
+        cfg.set_persisted_pause_state(PauseState::Until(1_900_000_000));
+        cfg.save_to(&cfg_path).unwrap();
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw.contains("pause_mode = \"until\""));
+        assert!(raw.contains("pause_until = 1900000000"));
+        let loaded = Config::load_checked_from(&cfg_path, Some(&db_path));
+        assert!(!loaded.corrupted);
+        assert_eq!(
+            loaded.config.persisted_pause_state(),
+            PauseState::Until(1_900_000_000)
+        );
+
+        // 4. Malformed `pause_mode = "until"` without timestamp fails closed to Indefinite
+        let bad_until = Config {
+            pause_mode: PauseMode::Until,
+            pause_until: None,
+            ..Config::default()
+        };
+        assert_eq!(bad_until.persisted_pause_state(), PauseState::Indefinite);
+
+        // 5. Startup expiry resolution
+        assert_eq!(
+            resolve_startup_pause_state(PauseState::Recording, 1_000),
+            (PauseState::Recording, false)
+        );
+        assert_eq!(
+            resolve_startup_pause_state(PauseState::Indefinite, 1_000),
+            (PauseState::Indefinite, false)
+        );
+        assert_eq!(
+            resolve_startup_pause_state(PauseState::Until(1_500), 1_000),
+            (PauseState::Until(1_500), false)
+        );
+        assert_eq!(
+            resolve_startup_pause_state(PauseState::Until(1_000), 1_000),
+            (PauseState::Recording, true)
+        );
+        assert_eq!(
+            resolve_startup_pause_state(PauseState::Until(900), 1_000),
+            (PauseState::Recording, true)
+        );
     }
 }

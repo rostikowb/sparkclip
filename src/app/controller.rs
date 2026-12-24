@@ -3,8 +3,10 @@ use crate::app::format::{
     summary_row_height,
 };
 use crate::app::runtime_policy::RuntimePolicy;
-use crate::app::workers::{HotkeyUiEvent, PasteErrorMailbox, PasteFeedback, PasteMessage};
-use crate::config::{AccentMode, Config, ThemeMode};
+use crate::app::workers::{
+    HotkeyUiEvent, PasteErrorMailbox, PasteFeedback, PasteMessage, PauseUiEvent,
+};
+use crate::config::{resolve_startup_pause_state, AccentMode, Config, PauseState, ThemeMode};
 use crate::diagnostics;
 use crate::i18n::Language;
 use crate::search::catalog::{find_glyph, GlyphGroup, GlyphItem, EMOJI_GROUPS, SYMBOL_GROUPS};
@@ -22,8 +24,9 @@ use crate::win32::clipboard::{
 use crate::win32::dcomp_backend;
 use crate::win32::paste::{capture_foreground_window, paste_into_window};
 use crate::win32::service::{
-    bump_history_gen, bump_privacy_gen, is_recording_paused, set_recording_paused, HotkeyError,
-    HotkeyErrorKind, ServiceHandle,
+    bump_history_gen, bump_privacy_gen, current_pause_snapshot, current_pause_state,
+    format_local_hhmm, is_recording_paused, mark_resume_capture_boundary, now_unix_secs,
+    set_pause_state, HotkeyError, HotkeyErrorKind, PauseChangeSource, ServiceHandle,
 };
 use crate::win32::system::{
     is_running_elevated, is_window_elevated, read_reduce_motion, read_system_accent,
@@ -202,6 +205,23 @@ fn push_paste_feedback_if_current(
             app.invoke_section_changed("__paste_error".into());
         }
     });
+}
+
+/// Applies `state` to `cfg` in RAM unconditionally, then attempts atomic persistence.
+/// If saving to disk fails, keeps `state` applied in RAM and returns `false` so the caller
+/// can warn the user that the pause state may not persist across restart.
+pub fn persist_pause_state_to_config(
+    cfg: &mut Config,
+    state: PauseState,
+    safe_mode: bool,
+    persist: impl FnOnce(&Config) -> std::io::Result<()>,
+) -> bool {
+    cfg.set_persisted_pause_state(state);
+    let mut candidate = cfg.clone();
+    if safe_mode {
+        candidate.needs_privacy_confirmation = true;
+    }
+    persist(&candidate).is_ok()
 }
 
 pub const MAIN_HOTKEY_PRESETS: [&str; 4] = ["Win+V", "Alt+V", "Ctrl+Shift+V", "Ctrl+`"];
@@ -821,8 +841,28 @@ impl Controller {
         self.sync_settings_props(app);
     }
 
+    pub fn sync_pause_ui(&mut self, app: &AppWindow) {
+        let state = current_pause_state();
+        self.paused = state.is_paused();
+        app.set_paused(self.paused);
+        app.set_safe_mode(Config::is_safe_mode());
+        let (banner, menu_label) = match state {
+            PauseState::Until(until) => {
+                let hhmm = format_local_hhmm(until);
+                let text = self.config.lang.text();
+                (
+                    crate::i18n::format(text.recording_paused_until, &[("time", &hhmm)]),
+                    crate::i18n::format(text.tray_paused_until, &[("time", &hhmm)]),
+                )
+            }
+            PauseState::Recording | PauseState::Indefinite => (String::new(), String::new()),
+        };
+        app.set_pause_banner_text(banner.into());
+        app.set_pause_until_label(menu_label.into());
+    }
+
     /// Surfaces the Safe Mode warning banner & toast without ever hiding an open popup
-    /// or confirming Safe Mode (used by both tray `MENU_RESUME` and UI `set-paused(false)` — R4-01).
+    /// or confirming Safe Mode (used by both tray `MENU_RESUME` and UI Resume — R4-01).
     pub fn show_safe_mode_warning(
         &mut self,
         app: &AppWindow,
@@ -837,39 +877,94 @@ impl Controller {
                 self.render_current_section(app);
             }
         }
-        self.paused = is_recording_paused();
-        app.set_paused(self.paused);
-        app.set_safe_mode(Config::is_safe_mode());
+        self.sync_pause_ui(app);
         let msg = self.config.lang.text().safe_mode_review;
         self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
     }
 
-    /// Sets explicit pause state (`true` = Pause, `false` = Resume) without blind toggling (R4-05).
+    /// Unified UI entry point for setting timed pause, indefinite pause, or resuming.
     /// Never confirms Safe Mode: attempting normal Resume while in Safe Mode shows the warning
     /// banner instead so the user must explicitly confirm privacy settings (R4-01).
-    pub fn set_pause_recording(
+    /// If saving to disk fails, keeps the pause applied in RAM and warns the user.
+    pub fn apply_user_pause_state(
         &mut self,
-        desired_paused: bool,
+        target: PauseState,
         app: &AppWindow,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
-        if !desired_paused && Config::is_safe_mode() {
+        if !target.is_paused() && Config::is_safe_mode() {
             self.show_safe_mode_warning(app, ctrl_rc);
             return;
         }
 
-        let prev = is_recording_paused();
-        let next = set_recording_paused(desired_paused);
-        self.paused = next;
-        self.service.refresh_tray();
-        app.set_paused(next);
-        if self.is_picker() || !self.paused || prev == next {
-            let msg = if self.paused {
-                self.config.lang.text().recording_paused
-            } else {
-                self.config.lang.text().recording_resumed
+        let prev = current_pause_state();
+        let effect = set_pause_state(target);
+        self.service.sync_pause_timer();
+        self.sync_pause_ui(app);
+
+        let saved = persist_pause_state_to_config(
+            &mut self.config,
+            effect.state,
+            Config::is_safe_mode(),
+            |cfg| cfg.save_explicit(),
+        );
+
+        if !saved {
+            let msg = self.config.lang.text().pause_persist_failed;
+            self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+            return;
+        }
+
+        if self.is_picker() || !effect.state.is_paused() || prev == effect.state {
+            let msg = match effect.state {
+                PauseState::Recording => self.config.lang.text().recording_resumed.to_string(),
+                PauseState::Indefinite => self.config.lang.text().recording_paused.to_string(),
+                PauseState::Until(until) => {
+                    let hhmm = format_local_hhmm(until);
+                    crate::i18n::format(
+                        self.config.lang.text().recording_paused_until,
+                        &[("time", &hhmm)],
+                    )
+                }
             };
-            self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
+            self.show_notice(app, &msg, false, false, app.as_weak(), ctrl_rc);
+        }
+    }
+
+    /// Handles pause transitions originating from the Win32 service (tray menu or auto-resume timer).
+    pub fn handle_pause_ui_event(
+        &mut self,
+        ev: PauseUiEvent,
+        app: &AppWindow,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        let current = current_pause_snapshot();
+        self.sync_pause_ui(app);
+        if ev.seq != current.seq {
+            return;
+        }
+        match ev.source {
+            PauseChangeSource::TimerAutoResume => {
+                // Auto-resume quietly: persist without intrusive notification or Safe Mode overwrite.
+                self.config.set_persisted_pause_state(ev.state);
+                let _ = self.config.save_implicit();
+            }
+            PauseChangeSource::Tray => {
+                let saved = persist_pause_state_to_config(
+                    &mut self.config,
+                    ev.state,
+                    Config::is_safe_mode(),
+                    |cfg| cfg.save_explicit(),
+                );
+                if !saved {
+                    let msg = self.config.lang.text().pause_persist_failed;
+                    if self.popup_visible {
+                        self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+                    } else {
+                        self.service.show_tray_notice("SparkClip", msg, true);
+                    }
+                }
+            }
         }
     }
 
@@ -891,6 +986,11 @@ impl Controller {
         if let Some(d) = self.draft_days {
             candidate.retention_days = d;
         }
+        let (resolved_pause, expired_while_safe) =
+            resolve_startup_pause_state(current_pause_state(), now_unix_secs());
+        if expired_while_safe {
+            candidate.set_persisted_pause_state(PauseState::Recording);
+        }
         if candidate.confirm_safe_mode().is_err() {
             let msg = self.config.lang.text().settings_save_failed;
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
@@ -899,6 +999,12 @@ impl Controller {
         self.config = candidate;
         self.draft_limit = None;
         self.draft_days = None;
+
+        // Preserve privacy boundary for anything copied while Safe Mode was active.
+        mark_resume_capture_boundary();
+        if expired_while_safe || resolved_pause != current_pause_state() {
+            set_pause_state(resolved_pause);
+        }
 
         let mut pruned = false;
         if let Ok(d) = self.db.lock() {
@@ -917,11 +1023,8 @@ impl Controller {
         } else {
             self.publish_policy_locked(false);
         }
-        app.set_safe_mode(false);
-        let next = set_recording_paused(false);
-        self.paused = next;
-        self.service.refresh_tray();
-        app.set_paused(next);
+        self.service.sync_pause_timer();
+        self.sync_pause_ui(app);
         if pruned {
             self.reload_from_db();
             self.render_current_section(app);
@@ -986,10 +1089,8 @@ impl Controller {
     }
 
     pub fn render_current_section(&mut self, app: &AppWindow) {
-        self.paused = is_recording_paused();
         app.set_section(self.section.clone().into());
-        app.set_paused(self.paused);
-        app.set_safe_mode(Config::is_safe_mode());
+        self.sync_pause_ui(app);
 
         let query_raw = self.view().query.clone();
         let filter = self.view().filter.clone();
@@ -1984,5 +2085,37 @@ mod tests {
 
         let invalid = format_hotkey_error(Language::EN, "BadKey", &HotkeyError::invalid());
         assert!(invalid.contains("BadKey"));
+    }
+
+    #[test]
+    fn pause_disk_save_failure_still_applies_pause_in_ram() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.persisted_pause_state(), PauseState::Recording);
+
+        // Simulated disk write failure -> returns false (so caller warns user),
+        // but RAM config MUST reflect the pause anyway!
+        let saved = persist_pause_state_to_config(
+            &mut cfg,
+            PauseState::Until(1_800_000_000),
+            false,
+            |_c| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "ro")),
+        );
+        assert!(!saved);
+        assert_eq!(cfg.persisted_pause_state(), PauseState::Until(1_800_000_000));
+
+        // Indefinite pause in Safe Mode preserves needs_privacy_confirmation in candidate
+        let mut saw_safe_flag = false;
+        let saved_safe = persist_pause_state_to_config(
+            &mut cfg,
+            PauseState::Indefinite,
+            true,
+            |c| {
+                saw_safe_flag = c.needs_privacy_confirmation;
+                Ok(())
+            },
+        );
+        assert!(saved_safe);
+        assert!(saw_safe_flag);
+        assert_eq!(cfg.persisted_pause_state(), PauseState::Indefinite);
     }
 }

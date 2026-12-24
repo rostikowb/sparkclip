@@ -1,19 +1,23 @@
-use crate::i18n::Language;
+use crate::config::PauseState;
+use crate::i18n::{self, Language};
 use crate::win32::system::to_wide;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-    ERROR_HOTKEY_ALREADY_REGISTERED, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    ERROR_HOTKEY_ALREADY_REGISTERED, FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, SYSTEMTIME,
+    WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
     INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -26,12 +30,14 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, KillTimer, LoadIconW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK,
-    IDI_APPLICATION, KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WH_KEYBOARD_LL, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    SetTimer, SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK,
+    IDI_APPLICATION, KBDLLHOOKSTRUCT, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_KEYBOARD_LL,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMECHANGE,
+    WM_TIMER, WNDCLASSW,
 };
 
 const CLASS_NAME: PCWSTR = w!("SparkClipMsgWindow");
@@ -44,17 +50,253 @@ const WM_APP_UPDATE_TRAY: u32 = WM_APP + 6;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 7;
 const WM_APP_QUIT_APP: u32 = WM_APP + 8;
 const WM_APP_TRAY_BALLOON: u32 = WM_APP + 9;
+const WM_APP_SYNC_PAUSE_TIMER: u32 = WM_APP + 10;
 
 pub const HOTKEY_ID_MAIN_A: i32 = 1;
 pub const HOTKEY_ID_EMOJI: i32 = 2;
 pub const HOTKEY_ID_MAIN_B: i32 = 3;
 
 const MENU_OPEN: usize = 1001;
-const MENU_PAUSE: usize = 1002;
 const MENU_CLEAR: usize = 1003;
 const MENU_SETTINGS: usize = 1004;
 const MENU_QUIT: usize = 1005;
 const MENU_RESUME: usize = 1006;
+const MENU_PAUSE_5M: usize = 1010;
+const MENU_PAUSE_15M: usize = 1011;
+const MENU_PAUSE_30M: usize = 1012;
+const MENU_PAUSE_1H: usize = 1013;
+const MENU_PAUSE_INDEF: usize = 1014;
+const MENU_PAUSE_STATUS: usize = 1015;
+
+pub const PAUSE_DURATION_5M: i64 = 5 * 60;
+pub const PAUSE_DURATION_15M: i64 = 15 * 60;
+pub const PAUSE_DURATION_30M: i64 = 30 * 60;
+pub const PAUSE_DURATION_1H: i64 = 60 * 60;
+
+const PAUSE_TIMER_ID_BASE: usize = 0x5000;
+const PAUSE_TIMER_ID_SPAN: usize = 0x4000;
+const MAX_WIN32_TIMER_MS: u32 = 0x7FFF_FFFF;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseChangeSource {
+    Tray,
+    TimerAutoResume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseSnapshot {
+    pub state: PauseState,
+    pub seq: u64,
+    pub active_timer_id: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseTransitionEffect {
+    pub state: PauseState,
+    pub seq: u64,
+    pub kill_timer_id: Option<usize>,
+    pub arm_timer: Option<(usize, u32)>,
+    pub transitioned_to_recording: bool,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerFireOutcome {
+    Ignored,
+    Rearm {
+        kill_timer_id: Option<usize>,
+        new_timer_id: usize,
+        delay_ms: u32,
+    },
+    AutoResumed {
+        effect: PauseTransitionEffect,
+    },
+}
+
+/// Pure, unified pause state machine governing all transitions (startup, UI, tray,
+/// `WM_TIMER`, Sleep/Hibernate wake, and clock changes).
+#[derive(Debug, Default)]
+pub struct PauseStateMachine {
+    state: PauseState,
+    seq: u64,
+    timer_gen: usize,
+    active_timer_id: usize,
+}
+
+impl PauseStateMachine {
+    pub fn snapshot(&self) -> PauseSnapshot {
+        PauseSnapshot {
+            state: self.state,
+            seq: self.seq,
+            active_timer_id: self.active_timer_id,
+        }
+    }
+
+    fn next_timer_id(&mut self) -> usize {
+        self.timer_gen = self.timer_gen.wrapping_add(1);
+        PAUSE_TIMER_ID_BASE + (self.timer_gen % PAUSE_TIMER_ID_SPAN)
+    }
+
+    pub fn compute_delay_ms(until_secs: i64, now_secs: i64) -> Option<u32> {
+        let remaining_secs = until_secs.checked_sub(now_secs)?;
+        if remaining_secs <= 0 {
+            return None;
+        }
+        let ms = (remaining_secs as u128).saturating_mul(1000);
+        Some(ms.min(MAX_WIN32_TIMER_MS as u128).max(1000) as u32)
+    }
+
+    pub fn apply_transition(
+        &mut self,
+        target: PauseState,
+        now_secs: i64,
+    ) -> PauseTransitionEffect {
+        let effective_target = match target {
+            PauseState::Until(until) if until <= now_secs => PauseState::Recording,
+            other => other,
+        };
+
+        let prev = self.state;
+        let was_paused = prev.is_paused();
+        let now_paused = effective_target.is_paused();
+        let changed = prev != effective_target;
+
+        let kill_timer_id = if self.active_timer_id != 0
+            && (changed || matches!(effective_target, PauseState::Until(_)))
+        {
+            let old = self.active_timer_id;
+            self.active_timer_id = 0;
+            Some(old)
+        } else {
+            None
+        };
+
+        let arm_timer = match effective_target {
+            PauseState::Until(until) => {
+                if let Some(delay_ms) = Self::compute_delay_ms(until, now_secs) {
+                    let id = self.next_timer_id();
+                    self.active_timer_id = id;
+                    Some((id, delay_ms))
+                } else {
+                    None
+                }
+            }
+            PauseState::Recording | PauseState::Indefinite => None,
+        };
+
+        self.state = effective_target;
+        if changed || kill_timer_id.is_some() || arm_timer.is_some() {
+            self.seq = self.seq.wrapping_add(1);
+        }
+
+        PauseTransitionEffect {
+            state: effective_target,
+            seq: self.seq,
+            kill_timer_id,
+            arm_timer,
+            transitioned_to_recording: was_paused && !now_paused,
+            changed,
+        }
+    }
+
+    /// Validates ALL FOUR invariants before auto-resume on `WM_TIMER`:
+    /// (a) timed pause is still active,
+    /// (b) `event_id` matches the currently armed timer,
+    /// (c) wall-clock `pause_until` has been reached,
+    /// (d) Safe Mode is not active.
+    pub fn handle_timer_fired(
+        &mut self,
+        event_id: usize,
+        now_secs: i64,
+        safe_mode: bool,
+    ) -> TimerFireOutcome {
+        let PauseState::Until(until) = self.state else {
+            return TimerFireOutcome::Ignored;
+        };
+        if self.active_timer_id == 0 || event_id != self.active_timer_id {
+            return TimerFireOutcome::Ignored;
+        }
+        if safe_mode {
+            self.active_timer_id = 0;
+            return TimerFireOutcome::Ignored;
+        }
+        if let Some(delay_ms) = Self::compute_delay_ms(until, now_secs) {
+            let old = self.active_timer_id;
+            let new_id = self.next_timer_id();
+            self.active_timer_id = new_id;
+            return TimerFireOutcome::Rearm {
+                kill_timer_id: Some(old),
+                new_timer_id: new_id,
+                delay_ms,
+            };
+        }
+        let effect = self.apply_transition(PauseState::Recording, now_secs);
+        TimerFireOutcome::AutoResumed { effect }
+    }
+
+    /// Reconciles timed pause after Sleep/Hibernate (`WM_POWERBROADCAST`) or wall-clock change (`WM_TIMECHANGE`).
+    pub fn reconcile_wall_clock(&mut self, now_secs: i64, safe_mode: bool) -> TimerFireOutcome {
+        let PauseState::Until(until) = self.state else {
+            return TimerFireOutcome::Ignored;
+        };
+        if let Some(delay_ms) = Self::compute_delay_ms(until, now_secs) {
+            let kill_timer_id = if self.active_timer_id != 0 {
+                Some(self.active_timer_id)
+            } else {
+                None
+            };
+            let new_id = self.next_timer_id();
+            self.active_timer_id = new_id;
+            TimerFireOutcome::Rearm {
+                kill_timer_id,
+                new_timer_id: new_id,
+                delay_ms,
+            }
+        } else if safe_mode {
+            self.active_timer_id = 0;
+            TimerFireOutcome::Ignored
+        } else {
+            let effect = self.apply_transition(PauseState::Recording, now_secs);
+            TimerFireOutcome::AutoResumed { effect }
+        }
+    }
+}
+
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Formats a UTC Unix timestamp as local wall-clock `HH:MM` (e.g. `14:35`) using Win32
+/// timezone conversion (`SystemTimeToTzSpecificLocalTime`, DST-aware, zero external crates).
+pub fn format_local_hhmm(unix_secs: i64) -> String {
+    const WINDOWS_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+    const TICKS_PER_SEC: u64 = 10_000_000;
+    let Some(win_secs) = unix_secs
+        .checked_add(WINDOWS_EPOCH_OFFSET_SECS)
+        .and_then(|s| u64::try_from(s).ok())
+    else {
+        return String::new();
+    };
+    let ticks = win_secs.saturating_mul(TICKS_PER_SEC);
+    let ft = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc_st = SYSTEMTIME::default();
+    let mut local_st = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc_st).is_err() {
+            return String::new();
+        }
+        if SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut local_st).is_err() {
+            return format!("{:02}:{:02}", utc_st.wHour, utc_st.wMinute);
+        }
+    }
+    format!("{:02}:{:02}", local_st.wHour, local_st.wMinute)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyErrorKind {
@@ -128,7 +370,11 @@ pub enum ServiceEvent {
     OpenClipboard,
     OpenEmoji,
     ShowSafeModeWarning,
-    PausedChanged(bool),
+    PauseStateChanged {
+        state: PauseState,
+        seq: u64,
+        source: PauseChangeSource,
+    },
     ClearUnpinned,
     OpenSettings,
     MainHotkeyStaged {
@@ -610,24 +856,56 @@ pub fn bump_privacy_gen() -> u64 {
     PRIVACY_GEN.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-static PAUSE_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PAUSE_MACHINE: std::sync::Mutex<PauseStateMachine> =
+    std::sync::Mutex::new(PauseStateMachine {
+        state: PauseState::Recording,
+        seq: 0,
+        timer_gen: 0,
+        active_timer_id: 0,
+    });
+static WIN32_ARMED_TIMER_ID: AtomicUsize = AtomicUsize::new(0);
 
-/// Sets recording pause state explicitly (idempotent; avoids blind toggle races between
-/// tray and UI — R4-05).
-pub fn set_recording_paused(paused: bool) -> bool {
-    let _guard = PAUSE_MUTATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = TRAY_PAUSED.load(Ordering::SeqCst);
-    if prev != paused {
-        if !paused {
-            // Snapshot clipboard sequence BEFORE unpausing so any queued WM_CLIPBOARDUPDATE
-            // from before Resume is dropped (R3-07).
-            let seq = crate::win32::clipboard::current_clipboard_seq();
-            crate::win32::clipboard::mark_capture_boundary(seq);
-        }
-        TRAY_PAUSED.store(paused, Ordering::SeqCst);
+fn apply_effect_to_atomics(effect: &PauseTransitionEffect) {
+    if effect.transitioned_to_recording {
+        // Snapshot clipboard sequence BEFORE unpausing so any queued WM_CLIPBOARDUPDATE
+        // from before Resume is dropped (R3-07).
+        let seq = crate::win32::clipboard::current_clipboard_seq();
+        crate::win32::clipboard::mark_capture_boundary(seq);
+    }
+    TRAY_PAUSED.store(effect.state.is_paused(), Ordering::SeqCst);
+    if effect.changed {
         CAPTURE_EPOCH.fetch_add(1, Ordering::SeqCst);
     }
-    paused
+}
+
+pub fn current_pause_snapshot() -> PauseSnapshot {
+    PAUSE_MACHINE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot()
+}
+
+pub fn current_pause_state() -> PauseState {
+    current_pause_snapshot().state
+}
+
+/// Unified entry point for all pause transitions (Startup, UI, Tray).
+/// Atomically updates the pause state machine, clipboard sequence boundary, `TRAY_PAUSED`,
+/// and `CAPTURE_EPOCH`.
+pub fn set_pause_state(target: PauseState) -> PauseTransitionEffect {
+    let mut machine = PAUSE_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+    let effect = machine.apply_transition(target, now_unix_secs());
+    apply_effect_to_atomics(&effect);
+    effect
+}
+
+/// Marks the current clipboard sequence as a capture boundary and advances `CAPTURE_EPOCH`
+/// (used when exiting Safe Mode so nothing copied while Safe Mode was active can be recorded).
+pub fn mark_resume_capture_boundary() {
+    let _guard = PAUSE_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = crate::win32::clipboard::current_clipboard_seq();
+    crate::win32::clipboard::mark_capture_boundary(seq);
+    CAPTURE_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 pub struct SingleInstanceGuard {
@@ -768,6 +1046,15 @@ impl ServiceHandle {
         }
     }
 
+    pub fn sync_pause_timer(&self) {
+        let hwnd = HWND(self.hwnd as *mut c_void);
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_SYNC_PAUSE_TIMER, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     /// Shows a non-intrusive Windows tray notification without stealing window focus
     /// (used when an async background operation such as PNG paste or Ctrl+V injection
     /// fails while the popup is hidden).
@@ -867,6 +1154,7 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
     WM_TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::SeqCst);
     let _ = AddClipboardFormatListener(hwnd);
     add_tray_icon(hwnd);
+    sync_win32_pause_timer(hwnd);
 
     let mut backend = Win32HotkeyBackend {
         hwnd,
@@ -978,6 +1266,10 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
         DispatchMessageW(&msg);
     }
 
+    let armed = WIN32_ARMED_TIMER_ID.swap(0, Ordering::SeqCst);
+    if armed != 0 {
+        let _ = KillTimer(Some(hwnd), armed);
+    }
     if let Some(h) = backend.ll_hook.take() {
         let _ = UnhookWindowsHookEx(h);
     }
@@ -1209,15 +1501,155 @@ unsafe fn make_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
         ..Default::default()
     };
 
-    let paused = TRAY_PAUSED.load(Ordering::Relaxed);
+    let safe_mode = crate::config::Config::is_safe_mode();
+    let pause_state = current_pause_state();
     let text = tray_language().text();
-    let tip = if paused {
+    let tip_owned: String;
+    let tip = if safe_mode {
         text.tray_tip_paused
     } else {
-        text.tray_tip
+        match pause_state {
+            PauseState::Recording => text.tray_tip,
+            PauseState::Indefinite => text.tray_tip_paused,
+            PauseState::Until(until) => {
+                let hhmm = format_local_hhmm(until);
+                tip_owned = i18n::format(text.tray_tip_paused_until, &[("time", &hhmm)]);
+                &tip_owned
+            }
+        }
     };
     write_tray_text(&mut nid.szTip, tip);
     nid
+}
+
+unsafe fn sync_win32_pause_timer(hwnd: HWND) {
+    let snap = current_pause_snapshot();
+    let desired_id = snap.active_timer_id;
+    let prev_id = WIN32_ARMED_TIMER_ID.load(Ordering::SeqCst);
+    if prev_id != desired_id {
+        if prev_id != 0 {
+            let _ = KillTimer(Some(hwnd), prev_id);
+            WIN32_ARMED_TIMER_ID.store(0, Ordering::SeqCst);
+        }
+        if desired_id != 0
+            && let PauseState::Until(until) = snap.state
+        {
+            let delay_ms = PauseStateMachine::compute_delay_ms(until, now_unix_secs()).unwrap_or(1000);
+            if SetTimer(Some(hwnd), desired_id, delay_ms, None) != 0 {
+                WIN32_ARMED_TIMER_ID.store(desired_id, Ordering::SeqCst);
+            }
+        }
+    }
+    modify_tray_icon(hwnd);
+}
+
+unsafe fn apply_tray_pause_choice(hwnd: HWND, target: PauseState) {
+    let effect = set_pause_state(target);
+    sync_win32_pause_timer(hwnd);
+    emit(ServiceEvent::PauseStateChanged {
+        state: effect.state,
+        seq: effect.seq,
+        source: PauseChangeSource::Tray,
+    });
+}
+
+unsafe fn handle_win32_pause_timer_fired(hwnd: HWND, event_id: usize) {
+    // Explicitly stop periodic Win32 SetTimer immediately, even for stale events.
+    let _ = KillTimer(Some(hwnd), event_id);
+    if WIN32_ARMED_TIMER_ID.load(Ordering::SeqCst) == event_id {
+        WIN32_ARMED_TIMER_ID.store(0, Ordering::SeqCst);
+    }
+
+    let outcome = {
+        let mut machine = PAUSE_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+        let out = machine.handle_timer_fired(
+            event_id,
+            now_unix_secs(),
+            crate::config::Config::is_safe_mode(),
+        );
+        if let TimerFireOutcome::AutoResumed { ref effect } = out {
+            apply_effect_to_atomics(effect);
+        }
+        out
+    };
+
+    match outcome {
+        TimerFireOutcome::Ignored => {}
+        TimerFireOutcome::Rearm {
+            kill_timer_id,
+            new_timer_id,
+            delay_ms,
+        } => {
+            if let Some(old) = kill_timer_id {
+                let _ = KillTimer(Some(hwnd), old);
+            }
+            if SetTimer(Some(hwnd), new_timer_id, delay_ms, None) != 0 {
+                WIN32_ARMED_TIMER_ID.store(new_timer_id, Ordering::SeqCst);
+            }
+        }
+        TimerFireOutcome::AutoResumed { effect } => {
+            modify_tray_icon(hwnd);
+            emit(ServiceEvent::PauseStateChanged {
+                state: effect.state,
+                seq: effect.seq,
+                source: PauseChangeSource::TimerAutoResume,
+            });
+        }
+    }
+}
+
+unsafe fn reconcile_win32_pause_after_clock_event(hwnd: HWND) {
+    let outcome = {
+        let mut machine = PAUSE_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+        let out =
+            machine.reconcile_wall_clock(now_unix_secs(), crate::config::Config::is_safe_mode());
+        if let TimerFireOutcome::AutoResumed { ref effect } = out {
+            apply_effect_to_atomics(effect);
+        }
+        out
+    };
+
+    match outcome {
+        TimerFireOutcome::Ignored => {
+            if current_pause_snapshot().active_timer_id == 0 {
+                let prev = WIN32_ARMED_TIMER_ID.swap(0, Ordering::SeqCst);
+                if prev != 0 {
+                    let _ = KillTimer(Some(hwnd), prev);
+                }
+            }
+        }
+        TimerFireOutcome::Rearm {
+            kill_timer_id,
+            new_timer_id,
+            delay_ms,
+        } => {
+            let prev = WIN32_ARMED_TIMER_ID.swap(0, Ordering::SeqCst);
+            if prev != 0 {
+                let _ = KillTimer(Some(hwnd), prev);
+            }
+            if let Some(old) = kill_timer_id
+                && old != prev
+            {
+                let _ = KillTimer(Some(hwnd), old);
+            }
+            if SetTimer(Some(hwnd), new_timer_id, delay_ms, None) != 0 {
+                WIN32_ARMED_TIMER_ID.store(new_timer_id, Ordering::SeqCst);
+            }
+            modify_tray_icon(hwnd);
+        }
+        TimerFireOutcome::AutoResumed { effect } => {
+            let prev = WIN32_ARMED_TIMER_ID.swap(0, Ordering::SeqCst);
+            if prev != 0 {
+                let _ = KillTimer(Some(hwnd), prev);
+            }
+            modify_tray_icon(hwnd);
+            emit(ServiceEvent::PauseStateChanged {
+                state: effect.state,
+                seq: effect.seq,
+                source: PauseChangeSource::TimerAutoResume,
+            });
+        }
+    }
 }
 
 unsafe fn add_tray_icon(hwnd: HWND) {
@@ -1254,21 +1686,61 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let text = tray_language().text();
-    let paused = TRAY_PAUSED.load(Ordering::Relaxed);
+    let safe_mode = crate::config::Config::is_safe_mode();
+    let pause_state = current_pause_state();
 
     let open_lbl = to_wide(text.tray_open);
-    let pause_lbl = to_wide(if paused {
-        text.tray_resume
-    } else {
-        text.tray_pause
-    });
+    let resume_lbl = to_wide(text.tray_resume);
+    let pause_lbl = to_wide(text.tray_pause);
     let clear_lbl = to_wide(text.tray_clear_unpinned);
     let settings_lbl = to_wide(text.tray_settings);
     let quit_lbl = to_wide(text.tray_quit);
 
     let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, PCWSTR(open_lbl.as_ptr()));
-    let pause_cmd = if paused { MENU_RESUME } else { MENU_PAUSE };
-    let _ = AppendMenuW(menu, MF_STRING, pause_cmd, PCWSTR(pause_lbl.as_ptr()));
+
+    if safe_mode {
+        let _ = AppendMenuW(menu, MF_STRING, MENU_RESUME, PCWSTR(resume_lbl.as_ptr()));
+    } else {
+        if pause_state.is_paused() {
+            let _ = AppendMenuW(menu, MF_STRING, MENU_RESUME, PCWSTR(resume_lbl.as_ptr()));
+            if let PauseState::Until(until) = pause_state {
+                let hhmm = format_local_hhmm(until);
+                let until_text = i18n::format(text.tray_paused_until, &[("time", &hhmm)]);
+                let until_lbl = to_wide(&until_text);
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | MF_GRAYED,
+                    MENU_PAUSE_STATUS,
+                    PCWSTR(until_lbl.as_ptr()),
+                );
+            }
+        }
+        if let Ok(pause_sub) = CreatePopupMenu() {
+            let p5 = to_wide(text.tray_pause_5m);
+            let p15 = to_wide(text.tray_pause_15m);
+            let p30 = to_wide(text.tray_pause_30m);
+            let p1h = to_wide(text.tray_pause_1h);
+            let pindef = to_wide(text.tray_pause_indefinite);
+            let _ = AppendMenuW(pause_sub, MF_STRING, MENU_PAUSE_5M, PCWSTR(p5.as_ptr()));
+            let _ = AppendMenuW(pause_sub, MF_STRING, MENU_PAUSE_15M, PCWSTR(p15.as_ptr()));
+            let _ = AppendMenuW(pause_sub, MF_STRING, MENU_PAUSE_30M, PCWSTR(p30.as_ptr()));
+            let _ = AppendMenuW(pause_sub, MF_STRING, MENU_PAUSE_1H, PCWSTR(p1h.as_ptr()));
+            let _ = AppendMenuW(pause_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                pause_sub,
+                MF_STRING,
+                MENU_PAUSE_INDEF,
+                PCWSTR(pindef.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                pause_sub.0 as usize,
+                PCWSTR(pause_lbl.as_ptr()),
+            );
+        }
+    }
+
     let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAR, PCWSTR(clear_lbl.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, PCWSTR(settings_lbl.as_ptr()));
@@ -1336,6 +1808,29 @@ unsafe extern "system" fn wnd_proc(
             modify_tray_icon(hwnd);
             LRESULT(0)
         }
+        WM_APP_SYNC_PAUSE_TIMER => {
+            sync_win32_pause_timer(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let event_id = wparam.0;
+            if (PAUSE_TIMER_ID_BASE..PAUSE_TIMER_ID_BASE + PAUSE_TIMER_ID_SPAN).contains(&event_id)
+            {
+                handle_win32_pause_timer_fired(hwnd, event_id);
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let ev = wparam.0 as u32;
+            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                reconcile_win32_pause_after_clock_event(hwnd);
+            }
+            LRESULT(1)
+        }
+        WM_TIMECHANGE => {
+            reconcile_win32_pause_after_clock_event(hwnd);
+            LRESULT(0)
+        }
         WM_APP_TRAY_BALLOON => {
             if let Some((title, message, is_error)) =
                 PENDING_BALLOON.lock().ok().and_then(|mut g| g.take())
@@ -1364,11 +1859,20 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
                 MENU_OPEN => emit(ServiceEvent::OpenClipboard),
-                MENU_PAUSE => {
-                    // Explicit Pause (idempotent): never resumes if already paused (R4-05).
-                    let next = set_recording_paused(true);
-                    modify_tray_icon(hwnd);
-                    emit(ServiceEvent::PausedChanged(next));
+                MENU_PAUSE_5M => {
+                    apply_tray_pause_choice(hwnd, PauseState::Until(now_unix_secs() + PAUSE_DURATION_5M));
+                }
+                MENU_PAUSE_15M => {
+                    apply_tray_pause_choice(hwnd, PauseState::Until(now_unix_secs() + PAUSE_DURATION_15M));
+                }
+                MENU_PAUSE_30M => {
+                    apply_tray_pause_choice(hwnd, PauseState::Until(now_unix_secs() + PAUSE_DURATION_30M));
+                }
+                MENU_PAUSE_1H => {
+                    apply_tray_pause_choice(hwnd, PauseState::Until(now_unix_secs() + PAUSE_DURATION_1H));
+                }
+                MENU_PAUSE_INDEF => {
+                    apply_tray_pause_choice(hwnd, PauseState::Indefinite);
                 }
                 MENU_RESUME => {
                     if crate::config::Config::is_safe_mode() {
@@ -1377,9 +1881,7 @@ unsafe extern "system" fn wnd_proc(
                         // Safe Mode warning banner & toast (R4-01).
                         emit(ServiceEvent::ShowSafeModeWarning);
                     } else {
-                        let next = set_recording_paused(false);
-                        modify_tray_icon(hwnd);
-                        emit(ServiceEvent::PausedChanged(next));
+                        apply_tray_pause_choice(hwnd, PauseState::Recording);
                     }
                 }
                 MENU_CLEAR => emit(ServiceEvent::ClearUnpinned),
@@ -1457,18 +1959,25 @@ mod tests {
         assert_eq!(String::from_utf16(&buf[..3]).unwrap(), "ab\0");
     }
 
+    static PAUSE_GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn explicit_pause_is_idempotent_and_privacy_gen_advances() {
-        set_recording_paused(false);
+        let _lock = PAUSE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_pause_state(PauseState::Recording);
         let e0 = current_capture_epoch();
-        set_recording_paused(true);
+        set_pause_state(PauseState::Indefinite);
         let e1 = current_capture_epoch();
         assert!(e1 > e0);
         assert!(is_recording_paused());
 
-        // Calling Pause again when already paused (e.g. tray paused while UI showed "Pause")
-        // MUST stay paused and NOT accidentally toggle back to unpaused (R4-05).
-        assert!(set_recording_paused(true));
+        // Calling Pause again when already paused indefinitely MUST stay paused
+        // and NOT accidentally toggle back to unpaused (R4-05).
+        let repeat = set_pause_state(PauseState::Indefinite);
+        assert!(repeat.state.is_paused());
+        assert!(!repeat.changed);
         assert!(is_recording_paused());
         assert_eq!(current_capture_epoch(), e1);
 
@@ -1488,10 +1997,196 @@ mod tests {
         assert!(p1 > p0);
         assert_eq!(current_privacy_gen(), p1);
 
-        set_recording_paused(false);
+        set_pause_state(PauseState::Recording);
         let e2 = current_capture_epoch();
         assert!(e2 > e1);
         assert!(!is_recording_paused());
+    }
+
+    #[test]
+    fn timed_pause_timer_checks_all_four_invariants_and_handles_stale_events() {
+        let mut sm = PauseStateMachine::default();
+
+        // 1. Arm a 5-minute timed pause at t=1000 -> until=1300
+        let e1 = sm.apply_transition(PauseState::Until(1300), 1000);
+        assert_eq!(e1.state, PauseState::Until(1300));
+        assert!(e1.changed);
+        let (timer1, delay1) = e1.arm_timer.expect("timer armed");
+        assert_eq!(delay1, 300_000);
+
+        // 2. Check (b): Stale/wrong event ID is ignored
+        assert_eq!(
+            sm.handle_timer_fired(timer1 + 1, 1300, false),
+            TimerFireOutcome::Ignored
+        );
+        assert_eq!(sm.snapshot().state, PauseState::Until(1300));
+
+        // 3. Check (c): Early timer firing (wall-clock not reached yet) re-arms for remaining ms
+        let early = sm.handle_timer_fired(timer1, 1250, false);
+        let timer2 = match early {
+            TimerFireOutcome::Rearm {
+                kill_timer_id,
+                new_timer_id,
+                delay_ms,
+            } => {
+                assert_eq!(kill_timer_id, Some(timer1));
+                assert_ne!(new_timer_id, timer1);
+                assert_eq!(delay_ms, 50_000);
+                new_timer_id
+            }
+            other => panic!("expected Rearm, got {other:?}"),
+        };
+        // Old timer1 is now stale even after wall-clock reaches 1300
+        assert_eq!(
+            sm.handle_timer_fired(timer1, 1305, false),
+            TimerFireOutcome::Ignored
+        );
+
+        // 4. Check (d): Safe Mode active -> timer NEVER auto-resumes or exits Safe Mode
+        assert_eq!(
+            sm.handle_timer_fired(timer2, 1305, true),
+            TimerFireOutcome::Ignored
+        );
+        assert_eq!(sm.snapshot().state, PauseState::Until(1300));
+
+        // 5. Re-arm new timed pause (change duration to 30m at t=1100 -> until=2900)
+        let e2 = sm.apply_transition(PauseState::Until(2900), 1100);
+        let (timer3, delay3) = e2.arm_timer.expect("new timer");
+        assert_eq!(delay3, 1_800_000);
+        assert_ne!(timer3, timer2);
+
+        // Old timer2 arriving after duration change is ignored
+        assert_eq!(
+            sm.handle_timer_fired(timer2, 3000, false),
+            TimerFireOutcome::Ignored
+        );
+
+        // 6. All 4 checks pass at t=2900 -> auto-resumes via unified transition with transitioned_to_recording=true
+        match sm.handle_timer_fired(timer3, 2900, false) {
+            TimerFireOutcome::AutoResumed { effect } => {
+                assert_eq!(effect.state, PauseState::Recording);
+                assert!(effect.transitioned_to_recording);
+                assert!(effect.changed);
+            }
+            other => panic!("expected AutoResumed, got {other:?}"),
+        }
+        assert_eq!(sm.snapshot().state, PauseState::Recording);
+        assert_eq!(sm.snapshot().active_timer_id, 0);
+
+        // 7. Duplicate queued WM_TIMER after auto-resume fails check (a) and is ignored
+        assert_eq!(
+            sm.handle_timer_fired(timer3, 2901, false),
+            TimerFireOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn manual_indefinite_pause_cancels_timer_and_sleep_wake_reconciles_wall_clock() {
+        let mut sm = PauseStateMachine::default();
+
+        // Timed pause -> manual indefinite pause cancels timer
+        let e1 = sm.apply_transition(PauseState::Until(2000), 1000);
+        let (t1, _) = e1.arm_timer.expect("armed");
+
+        let e2 = sm.apply_transition(PauseState::Indefinite, 1100);
+        assert_eq!(e2.state, PauseState::Indefinite);
+        assert_eq!(e2.kill_timer_id, Some(t1));
+        assert!(e2.arm_timer.is_none());
+        assert!(!e2.transitioned_to_recording);
+
+        // Queued stale WM_TIMER from old timed pause MUST NOT cancel manual indefinite pause
+        assert_eq!(
+            sm.handle_timer_fired(t1, 2500, false),
+            TimerFireOutcome::Ignored
+        );
+        assert_eq!(sm.snapshot().state, PauseState::Indefinite);
+
+        // Wake from Sleep while Indefinite stays Indefinite
+        assert_eq!(
+            sm.reconcile_wall_clock(5000, false),
+            TimerFireOutcome::Ignored
+        );
+        assert_eq!(sm.snapshot().state, PauseState::Indefinite);
+
+        // Timed pause across Sleep/Hibernate:
+        // Case A: wakes BEFORE expiry -> re-arms for remaining wall-clock duration
+        let e3 = sm.apply_transition(PauseState::Until(6000), 5000);
+        let (t3, _) = e3.arm_timer.expect("armed");
+        match sm.reconcile_wall_clock(5700, false) {
+            TimerFireOutcome::Rearm {
+                kill_timer_id,
+                new_timer_id,
+                delay_ms,
+            } => {
+                assert_eq!(kill_timer_id, Some(t3));
+                assert_ne!(new_timer_id, t3);
+                assert_eq!(delay_ms, 300_000);
+            }
+            other => panic!("expected Rearm after partial sleep, got {other:?}"),
+        }
+
+        // Case B: wakes AFTER expiry while Safe Mode is active -> does NOT resume!
+        assert_eq!(
+            sm.reconcile_wall_clock(6100, true),
+            TimerFireOutcome::Ignored
+        );
+        assert_eq!(sm.snapshot().state, PauseState::Until(6000));
+
+        // Case C: wakes AFTER expiry without Safe Mode -> auto-resumes with boundary flag!
+        match sm.reconcile_wall_clock(6100, false) {
+            TimerFireOutcome::AutoResumed { effect } => {
+                assert_eq!(effect.state, PauseState::Recording);
+                assert!(effect.transitioned_to_recording);
+            }
+            other => panic!("expected AutoResumed after expired sleep, got {other:?}"),
+        }
+        assert_eq!(sm.snapshot().state, PauseState::Recording);
+    }
+
+    #[test]
+    fn format_local_hhmm_produces_valid_five_char_clock_time() {
+        let s = format_local_hhmm(1_700_000_000);
+        assert_eq!(s.len(), 5, "got {s:?}");
+        assert_eq!(&s[2..3], ":");
+        let hh: u32 = s[0..2].parse().unwrap();
+        let mm: u32 = s[3..5].parse().unwrap();
+        assert!(hh < 24 && mm < 60);
+    }
+
+    #[test]
+    fn auto_resume_preserves_capture_epoch_and_clipboard_boundary_and_never_exits_safe_mode() {
+        let _lock = PAUSE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_pause_state(PauseState::Recording);
+        let e0 = current_capture_epoch();
+
+        // Pause timed until now + 60s
+        let future = now_unix_secs() + 60;
+        let eff_pause = set_pause_state(PauseState::Until(future));
+        assert!(eff_pause.state.is_paused());
+        assert!(is_recording_paused());
+        let e1 = current_capture_epoch();
+        assert!(e1 > e0);
+
+        // Simulate timer firing at expiry -> apply_effect_to_atomics advances CAPTURE_EPOCH
+        // and marks current clipboard sequence boundary before unpausing.
+        let outcome = {
+            let mut m = PAUSE_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+            let tid = m.snapshot().active_timer_id;
+            let out = m.handle_timer_fired(tid, future, false);
+            if let TimerFireOutcome::AutoResumed { ref effect } = out {
+                apply_effect_to_atomics(effect);
+            }
+            out
+        };
+        assert!(matches!(outcome, TimerFireOutcome::AutoResumed { .. }));
+        assert!(!is_recording_paused());
+        assert!(current_capture_epoch() > e1);
+        assert!(
+            crate::win32::clipboard::is_current_clipboard_blocked_by_boundary(),
+            "Auto-resume must mark the current clipboard sequence as blocked so items copied during pause are never recorded"
+        );
     }
 
     #[derive(Default)]
