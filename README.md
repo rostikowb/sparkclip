@@ -83,12 +83,50 @@ Download `sparkclip.exe` from [**GitHub Releases**](https://github.com/rostikowb
 
 SparkClip includes **30 languages** for the interface and system tray. On first launch, it uses your Windows display language if available, otherwise English. Change it anytime in **Settings → Language**.
 
-:us:&nbsp;English &emsp; :ukraine:&nbsp;Українська &emsp; :belarus:&nbsp;Беларуская &emsp; :poland:&nbsp;Polski &emsp; :czech_republic:&nbsp;Čeština &emsp;
-:de:&nbsp;Deutsch &emsp; :netherlands:&nbsp;Nederlands &emsp; :fr:&nbsp;Français &emsp; :es:&nbsp;Español &emsp; :portugal:&nbsp;Português &emsp;
-:it:&nbsp;Italiano &emsp; :romania:&nbsp;Română &emsp; :lithuania:&nbsp;Lietuvių &emsp; :latvia:&nbsp;Latviešu &emsp; :estonia:&nbsp;Eesti &emsp;
-:finland:&nbsp;Suomi &emsp; :norway:&nbsp;Norsk&nbsp;(bokmål) &emsp; :sweden:&nbsp;Svenska &emsp; :denmark:&nbsp;Dansk &emsp; :tr:&nbsp;Türkçe &emsp;
-:azerbaijan:&nbsp;Azərbaycanca &emsp; :georgia:&nbsp;ქართული &emsp; :armenia:&nbsp;Հայերեն &emsp; :kazakhstan:&nbsp;Қазақша &emsp; :cn:&nbsp;简体中文 &emsp;
-:taiwan:&nbsp;繁體中文 &emsp; :jp:&nbsp;日本語 &emsp; :kr:&nbsp;한국어 &emsp; :vietnam:&nbsp;Tiếng&nbsp;Việt &emsp; :indonesia:&nbsp;Bahasa&nbsp;Indonesia
+<table>
+  <tr>
+    <td><img src="assets/flags/us.svg" width="20" alt=""/>&nbsp;English</td>
+    <td><img src="assets/flags/ua.svg" width="20" alt=""/>&nbsp;Українська</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/by.svg" width="20" alt=""/>&nbsp;Беларуская</td>
+    <td><img src="assets/flags/pl.svg" width="20" alt=""/>&nbsp;Polski</td>
+    <td><img src="assets/flags/cz.svg" width="20" alt=""/>&nbsp;Čeština</td>
+  </tr>
+  <tr>
+    <td><img src="assets/flags/de.svg" width="20" alt=""/>&nbsp;Deutsch</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/nl.svg" width="20" alt=""/>&nbsp;Nederlands</td>
+    <td><img src="assets/flags/fr.svg" width="20" alt=""/>&nbsp;Français</td>
+    <td><img src="assets/flags/es.svg" width="20" alt=""/>&nbsp;Español</td>
+    <td><img src="assets/flags/pt.svg" width="20" alt=""/>&nbsp;Português</td>
+  </tr>
+  <tr>
+    <td><img src="assets/flags/it.svg" width="20" alt=""/>&nbsp;Italiano</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/ro.svg" width="20" alt=""/>&nbsp;Română</td>
+    <td><img src="assets/flags/lt.svg" width="20" alt=""/>&nbsp;Lietuvių</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/lv.svg" width="20" alt=""/>&nbsp;Latviešu</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/ee.svg" width="20" alt=""/>&nbsp;Eesti</td>
+  </tr>
+  <tr>
+    <td><img src="assets/flags/fi.svg" width="20" alt=""/>&nbsp;Suomi</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/no.svg" width="20" alt=""/>&nbsp;Norsk (bokmål)</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/se.svg" width="20" alt=""/>&nbsp;Svenska</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/dk.svg" width="20" alt=""/>&nbsp;Dansk</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/tr.svg" width="20" alt=""/>&nbsp;Türkçe</td>
+  </tr>
+  <tr>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/az.svg" width="20" alt=""/>&nbsp;Azərbaycanca</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/ge.svg" width="20" alt=""/>&nbsp;ქართული</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/am.svg" width="20" alt=""/>&nbsp;Հայերեն</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/kz.svg" width="20" alt=""/>&nbsp;Қазақша</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/cn.svg" width="20" alt=""/>&nbsp;简体中文</td>
+  </tr>
+  <tr>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/tw.svg" width="20" alt=""/>&nbsp;繁體中文</td>
+    <td><img src="assets/flags/jp.svg" width="20" alt=""/>&nbsp;日本語</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/kr.svg" width="20" alt=""/>&nbsp;한국어</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/vn.svg" width="20" alt=""/>&nbsp;Tiếng Việt</td>
+    <td><img src="https://raw.githubusercontent.com/lipis/flag-icons/v7.9.0/flags/4x3/id.svg" width="20" alt=""/>&nbsp;Bahasa Indonesia</td>
+  </tr>
+</table>
 
 **Try it:** Press `Win + .` and search for `cat`, `кіт`, `kissa`, or `猫`. All four find the same emoji without switching languages.
 
