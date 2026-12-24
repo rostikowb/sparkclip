@@ -5,18 +5,22 @@ All notable changes to **SparkClip** are documented in this file.
 ## [0.2.0] - 2026-12-24
 
 ### Highlights
-Major **multilingual & usability release**: **30 bundled languages** with CLDR plural rules and automatic Windows locale detection, **Move to top after use** history ordering, **`` Ctrl+` ``** shortcut preset with conflict alerts, and a single-file `locales/*.toml` translation architecture — still **~6 MB idle RAM** and **0% idle CPU**.
+- **30 languages, up from 2.** SparkClip detects your Windows display language on first launch. You can change it in **Settings → Language**. Upgrading keeps your existing choice.
+- **Move to top after use.** Choose which clips move to the top when you paste or copy them: **Off**, **Unpinned**, or **All**. New installs default to **Unpinned**. Upgrades default to **Off** to preserve your `1–9` quick-paste order.
+- **Ctrl + Backtick** is now an option under **Settings → Shortcut**. SparkClip warns you if Windows can't register the shortcut because another app is using it.
 
-### Localization & Internationalization
-- **30 Bundled Languages:** Expanded SparkClip from 2 to **30 languages** — English (`en`), Українська (`uk`), Беларуская (`be`), Polski (`pl`), Čeština (`cs`), Deutsch (`de`), Nederlands (`nl`), Français (`fr`), Español (`es`), Português (`pt`), Italiano (`it`), Română (`ro`), Lietuvių (`lt`), Latviešu (`lv`), Eesti (`et`), Suomi (`fi`), Norsk (`nb`), Svenska (`sv`), Dansk (`da`), Türkçe (`tr`), Azərbaycanca (`az`), ქართული (`ka`), Հայերեն (`hy`), Қазақша (`kk`), 简体中文 (`zh`), 繁體中文 (`zh-Hant`), 日本語 (`ja`), 한국어 (`ko`), Tiếng Việt (`vi`), and Bahasa Indonesia (`id`) — with a scrollable language picker, native Windows fonts, CLDR plural rules, multilingual emoji/symbol search across all 30 languages, and 16-language Inno Setup wizard support.
-- **Automatic First-Launch Locale Detection:** Automatically selects the user's Windows UI language on fresh install (including `zh-TW`/`zh-HK`/`zh-MO` → `zh-Hant` and `nn`/`no` → `nb`) without ever overriding existing settings.
-- **Single-File Community Translations:** Compiled `locales/*.toml` catalogs with English fallback and automated CI completeness validation — contributors can add a new language with a single TOML file.
-- **Turkish & Azerbaijani Search Folding:** Properly folds dotted/dotless I (`İ`/`ı` → `i`) across both the emoji catalog and SQLite deep search, with automatic background re-indexing on upgrade from `v0.1.4`.
+### Languages & Search
+- Search for emoji and symbols in all 30 languages at once. For example, `cat`, `кіт`, `kissa`, and `猫` all find the same emoji.
+- Polish emoji search accepts both `miłość` and `milosc`. Turkish and Azerbaijani searches match dotted and dotless I in both the picker and clipboard history. Older clips remain searchable while SparkClip rebuilds the search index in the background.
+- The tray menu, notifications, and PNG file type labels follow the app language. Counts use each language's plural rules.
+- The Inno Setup installer now supports 16 languages, with separate options for Brazilian and European Portuguese.
+- Contributors can add a language with one file in `locales/`. Automated checks flag missing translations and placeholders.
 
-### Features & Fixes
-- **Move Item to Top After Use (#3, #4 — thanks @qiushui95):** Added a 3-state **Move to top after use** setting (`Off` / `Unpinned` / `All`) covering paste and copy actions; defaults to `Unpinned` on fresh installs and `Off` on existing configs so muscle-memory `1–9` shortcuts stay intact.
-- **`` Ctrl+` `` Hotkey Preset & Conflict Notice (#2 — thanks @qiushui95):** Added `` Ctrl+` `` to the global shortcut cycle and show a localized notification if Windows reports a shortcut conflict.
-- **Installer Bootstrap Hardening:** Fixed a case where a damaged installer configuration could enable clipboard capture and history cleanup instead of entering Safe Mode, and synced the canonical bootstrap allowlist with all 16 Inno Setup languages.
+### Safety & Release Checks
+- **Safe Mode:** With existing clipboard history, SparkClip now checks that a minimal settings file matches what the installer writes before allowing recording or automatic cleanup.
+- **VirusTotal:** When enabled, the release workflow checks the portable EXE and both installers before publication. It blocks the release if any file exceeds its detection threshold.
+
+Thanks to @qiushui95 for Simplified Chinese, Windows language detection, and the new shortcut (#2), as well as the history ordering option (#3, #4).
 
 ## [0.1.4] - 2026-12-23
 

@@ -14,7 +14,7 @@ Ultra-fast clipboard history, pinned snippets, offline image OCR, smart text tra
 [![License: MIT](https://img.shields.io/badge/License-MIT-BAABFF?style=flat-square)](LICENSE)
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/sparkclip/)
 
-[**Download Installer (Win11 x64)**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Portable EXE / ZIP**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Changelog**](CHANGELOG.md) · [**Keyboard Shortcuts**](#keyboard-shortcuts)
+[**Download Installer (Win11 x64)**](https://github.com/rostikowb/sparkclip/releases/latest) · [**Portable EXE / ZIP**](https://github.com/rostikowb/sparkclip/releases/latest) · [**30 Languages**](#languages) · [**Keyboard Shortcuts**](#keyboard-shortcuts) · [**Changelog**](CHANGELOG.md)
 
 </div>
 
@@ -58,9 +58,9 @@ SparkClip is a **single standalone ~11 MB Windows binary** powered by native Win
 - **Offline Windows 11 OCR (`Extract text`)** — Press `Space` on any copied screenshot to extract Ukrainian/English text offline using Windows' native `Media.Ocr` engine with **zero bundled ML weights**, then edit or paste immediately. Save any clip as PNG via `Ctrl + S`.
 - **Smart Auto-Classification & Live Swatches** — Automatically separates plain text, code (`Rust`, `TypeScript`, `Python`, `PowerShell`, `CSS`, `SQL`, `JSON`, `HTML`), URLs (domain + muted path), colors (`#HEX`, `rgb()`, `hsl()` with circular color swatch), screenshots (async PNG thumbnails), and Explorer files (`CF_HDROP`).
 - **1-Click Text Transforms** — Trim/clean whitespace, `UPPERCASE`, `lowercase`, `JSON Pretty-Print`, or open URLs directly from the right-click context menu or Quick Preview.
-- **Multilingual UI & Emoji Search (30 Languages) with Crisp SVG Flags** — Full interface, system tray, and emoji/symbol search across **30 languages**: English, Українська, Беларуская, Polski, Čeština, Deutsch, Nederlands, Français, Español, Português, Italiano, Română, Lietuvių, Latviešu, Eesti, Suomi, Norsk, Svenska, Dansk, Türkçe, Azərbaycanca, ქართული, Հայերեն, Қазақша, 简体中文, 繁體中文, 日本語, 한국어, Tiếng Việt, and Bahasa Indonesia (with automatic first-launch Windows locale detection). Country flags render as crisp vector SVGs instead of Windows letter pairs while pasting standard Unicode sequences.
+- **Multilingual Emoji & Symbol Search** — Search in [30 languages](#languages) at once, regardless of your interface language. The picker displays country flags as SVGs instead of Windows letter pairs and pastes them as standard Unicode.
 - **Password & Privacy Guard** — Automatically ignores `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `Clipboard Viewer Ignore` (`KeePassXC`, `1Password`, `Bitwarden`, etc.), custom excluded `.exe` apps, plus one-click Pause Recording.
-- **Pin Without Shuffling `1–9`** — Pinned clips stay in chronological order inside **Clipboard** so your muscle-memory `1–9` quick-paste numbers never jump around, and get their own dedicated **Pinned** tab.
+- **Move to Top After Use** — Choose which clips move to the top when you paste or copy them: **Off**, **Unpinned**, or **All**. Choose **Off** to keep your `1–9` quick-paste order stable. Pinned clips also have their own **Pinned** tab.
 - **Silent, Honest Auto-Updates** — Checks GitHub Releases once every 24h with **no intrusive popups**: just a subtle dot on `⚙`, an in-app **What's New** changelog, **Skip this version**, and **SHA-256 verification** before updating.
 
 ---
@@ -76,6 +76,23 @@ Download either installer from [**GitHub Releases**](https://github.com/rostikow
 Download `sparkclip.exe` from [**GitHub Releases**](https://github.com/rostikowb/sparkclip/releases/latest) and run it anywhere. Pass `--minimized` to launch straight into the system tray.
 
 > **Windows SmartScreen & Supply-Chain Trust:** Because SparkClip is a free, independent open-source project without a paid code-signing certificate, Windows SmartScreen may show *"Windows protected your PC"* on first run — click **More info → Run anyway** to proceed. Every binary and installer is compiled directly from this repository's public source code on GitHub-hosted `windows-latest` runners (never uploaded from a local machine) and ships with `SHA256SUMS.txt` plus cryptographic **GitHub Build Provenance Attestations (SLSA)** — or you can [build from source](#build-from-source) yourself.
+
+---
+
+## Languages
+
+SparkClip includes **30 languages** for the interface and system tray. On first launch, it uses your Windows display language if available, otherwise English. Change it anytime in **Settings → Language**.
+
+:us:&nbsp;English &emsp; :ukraine:&nbsp;Українська &emsp; :belarus:&nbsp;Беларуская &emsp; :poland:&nbsp;Polski &emsp; :czech_republic:&nbsp;Čeština &emsp;
+:de:&nbsp;Deutsch &emsp; :netherlands:&nbsp;Nederlands &emsp; :fr:&nbsp;Français &emsp; :es:&nbsp;Español &emsp; :portugal:&nbsp;Português &emsp;
+:it:&nbsp;Italiano &emsp; :romania:&nbsp;Română &emsp; :lithuania:&nbsp;Lietuvių &emsp; :latvia:&nbsp;Latviešu &emsp; :estonia:&nbsp;Eesti &emsp;
+:finland:&nbsp;Suomi &emsp; :norway:&nbsp;Norsk&nbsp;(bokmål) &emsp; :sweden:&nbsp;Svenska &emsp; :denmark:&nbsp;Dansk &emsp; :tr:&nbsp;Türkçe &emsp;
+:azerbaijan:&nbsp;Azərbaycanca &emsp; :georgia:&nbsp;ქართული &emsp; :armenia:&nbsp;Հայերեն &emsp; :kazakhstan:&nbsp;Қазақша &emsp; :cn:&nbsp;简体中文 &emsp;
+:taiwan:&nbsp;繁體中文 &emsp; :jp:&nbsp;日本語 &emsp; :kr:&nbsp;한국어 &emsp; :vietnam:&nbsp;Tiếng&nbsp;Việt &emsp; :indonesia:&nbsp;Bahasa&nbsp;Indonesia
+
+**Try it:** Press `Win + .` and search for `cat`, `кіт`, `kissa`, or `猫`. All four find the same emoji without switching languages.
+
+Missing your language or spotted a typo? [Add or improve a translation](#contribute-a-translation).
 
 ---
 
@@ -100,7 +117,7 @@ Download `sparkclip.exe` from [**GitHub Releases**](https://github.com/rostikowb
 
 ## Contribute a translation
 
-Copy [`locales/en.toml`](locales/en.toml) to `locales/<language-tag>.toml` (for example, `fr.toml` or `pt-BR.toml`). Set `name` to the language's **native name** and translate the values, not the keys. The next build includes the language in **Settings → Language** and in Windows language detection. No Rust or Slint edits, registration list, or extra files next to the EXE are needed.
+To improve a translation, edit its file in [`locales/`](locales/). To add a language, copy [`locales/en.toml`](locales/en.toml) to `locales/<language-tag>.toml` (for example, `is.toml` or `fr-CA.toml`). Set `name` to the language's **native name** and translate the values, not the keys. The next build includes the language in **Settings → Language** and in Windows language detection. No Rust or Slint edits, registration list, or extra files next to the EXE are needed.
 
 - If Windows font fallback misses characters, set `font` next to `name` to a Windows font family (see `zh.toml`). This also applies to the native name in the language picker.
 - Keep placeholders such as `{count}`, `{file}`, and `{error}`. You can reorder them.
@@ -108,7 +125,7 @@ Copy [`locales/en.toml`](locales/en.toml) to `locales/<language-tag>.toml` (for 
 - Translate `[groups]` and `[glyphs]` for the picker. `[aliases]` is optional: add space-separated search terms under a glyph key or `screenshot`. Search covers all bundled languages at once.
 - Run `cargo test --locked --test locales` before submitting. Missing entries use English while you work, but CI lists gaps and rejects incomplete catalogs.
 
-The app remembers an explicit language choice. On first launch it tries the Windows UI language, then less specific language tags, then English. The separate Inno Setup wizard uses its own `.isl` files.
+Windows language detection tries the full language tag first, then less specific tags. The separate Inno Setup wizard uses its own `.isl` files.
 
 ---
 
