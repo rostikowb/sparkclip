@@ -264,6 +264,25 @@ impl PauseStateMachine {
         }
     }
 
+    /// Fallback transition when Win32 `SetTimer` fails to arm an active timed-pause timer:
+    /// if `self.state` is still `PauseState::Until(_)` and `self.active_timer_id == failed_timer_id`,
+    /// unambiguously degrades to `PauseState::Indefinite` (clearing `active_timer_id` and bumping `seq`)
+    /// so neither tray UI, RAM state, wake/clock reconciliation, nor `config.toml` can stay in a
+    /// broken half-armed `Until` state that might unexpectedly auto-resume later.
+    pub fn handle_timer_arm_failed(
+        &mut self,
+        failed_timer_id: usize,
+        now_secs: i64,
+    ) -> Option<PauseTransitionEffect> {
+        if !matches!(self.state, PauseState::Until(_))
+            || self.active_timer_id == 0
+            || self.active_timer_id != failed_timer_id
+        {
+            return None;
+        }
+        Some(self.apply_transition(PauseState::Indefinite, now_secs))
+    }
+
     /// Reconciles pause state immediately upon exiting Safe Mode:
     /// - If an independent timed pause expired while Safe Mode was active, transitions to `Recording`.
     /// - If an independent timed pause is still in the future but had its timer cleared during Safe Mode,
@@ -1044,6 +1063,11 @@ pub struct ServiceHandle {
 }
 
 impl ServiceHandle {
+    #[cfg(test)]
+    pub fn noop() -> Self {
+        Self { hwnd: 0 }
+    }
+
     fn post_hotkey_cmd(&self, cmd: HotkeyCommand) {
         if let Ok(mut q) = HOTKEY_COMMANDS.lock() {
             q.push_back(cmd);
@@ -1656,22 +1680,27 @@ pub fn try_arm_pause_timer(
     }
 }
 
-unsafe fn arm_win32_pause_timer(
-    hwnd: HWND,
-    timer_id: usize,
-    delay_ms: u32,
-    state: PauseState,
-    seq: u64,
-) {
+unsafe fn arm_win32_pause_timer(hwnd: HWND, timer_id: usize, delay_ms: u32) {
     let armed = try_arm_pause_timer(&WIN32_ARMED_TIMER_ID, timer_id, delay_ms, |id, ms| {
         SetTimer(Some(hwnd), id, ms, None)
     });
     if !armed {
-        emit(ServiceEvent::PauseStateChanged {
-            state,
-            seq,
-            source: PauseChangeSource::TimerArmFailed,
-        });
+        let fallback = {
+            let mut machine = PAUSE_MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+            let eff = machine.handle_timer_arm_failed(timer_id, now_unix_secs());
+            if let Some(ref e) = eff {
+                apply_effect_to_atomics(e);
+            }
+            eff
+        };
+        if let Some(effect) = fallback {
+            modify_tray_icon(hwnd);
+            emit(ServiceEvent::PauseStateChanged {
+                state: effect.state,
+                seq: effect.seq,
+                source: PauseChangeSource::TimerArmFailed,
+            });
+        }
     }
 }
 
@@ -1688,7 +1717,7 @@ unsafe fn sync_win32_pause_timer(hwnd: HWND) {
             && let PauseState::Until(until) = snap.state
         {
             let delay_ms = PauseStateMachine::compute_delay_ms(until, now_unix_secs()).unwrap_or(1000);
-            arm_win32_pause_timer(hwnd, desired_id, delay_ms, snap.state, snap.seq);
+            arm_win32_pause_timer(hwnd, desired_id, delay_ms);
         }
     }
     modify_tray_icon(hwnd);
@@ -1734,8 +1763,7 @@ unsafe fn handle_win32_pause_timer_fired(hwnd: HWND, event_id: usize) {
             if let Some(old) = kill_timer_id {
                 let _ = KillTimer(Some(hwnd), old);
             }
-            let snap = current_pause_snapshot();
-            arm_win32_pause_timer(hwnd, new_timer_id, delay_ms, snap.state, snap.seq);
+            arm_win32_pause_timer(hwnd, new_timer_id, delay_ms);
         }
         TimerFireOutcome::AutoResumed { effect } => {
             modify_tray_icon(hwnd);
@@ -1789,7 +1817,7 @@ unsafe fn reconcile_win32_pause_after_clock_event(hwnd: HWND) {
                 seq: snap.seq,
                 source: PauseChangeSource::ClockSync,
             });
-            arm_win32_pause_timer(hwnd, new_timer_id, delay_ms, snap.state, snap.seq);
+            arm_win32_pause_timer(hwnd, new_timer_id, delay_ms);
         }
         TimerFireOutcome::AutoResumed { effect } => {
             let prev = WIN32_ARMED_TIMER_ID.swap(0, Ordering::SeqCst);
@@ -2758,5 +2786,39 @@ mod tests {
 
         // Clean up global pause state for subsequent tests
         set_pause_state(PauseState::Recording);
+    }
+
+    #[test]
+    fn set_timer_failure_degrades_timed_pause_to_indefinite_and_blocks_future_auto_resume() {
+        let mut sm = PauseStateMachine::default();
+        let e1 = sm.apply_transition(PauseState::Until(2000), 1000);
+        let (timer_id, _delay) = e1.arm_timer.expect("armed timer id");
+        let armed_slot = AtomicUsize::new(timer_id);
+
+        // Simulated SetTimer == 0 failure clears armed slot and degrades PauseStateMachine -> Indefinite
+        assert!(!try_arm_pause_timer(&armed_slot, timer_id, 60_000, |_, _| 0));
+        assert_eq!(armed_slot.load(Ordering::SeqCst), 0);
+
+        // Stale timer id failure is ignored and does not disturb active timed pause
+        assert!(sm.handle_timer_arm_failed(timer_id + 1, 1000).is_none());
+        assert_eq!(sm.snapshot().state, PauseState::Until(2000));
+
+        // Matching timer id failure transitions unambiguously to Indefinite and bumps seq
+        let degraded = sm
+            .handle_timer_arm_failed(timer_id, 1000)
+            .expect("must degrade active timed pause to Indefinite");
+        assert_eq!(degraded.state, PauseState::Indefinite);
+        assert!(degraded.seq > e1.seq);
+        assert!(!degraded.transitioned_to_recording);
+        assert!(degraded.arm_timer.is_none());
+        assert_eq!(sm.snapshot().state, PauseState::Indefinite);
+        assert_eq!(sm.snapshot().active_timer_id, 0);
+
+        // Duplicate failure call is a no-op
+        assert!(sm.handle_timer_arm_failed(timer_id, 1001).is_none());
+
+        // Subsequent wake / clock change past original `until` MUST NOT unexpectedly auto-resume
+        assert_eq!(sm.reconcile_wall_clock(5000, false), TimerFireOutcome::Ignored);
+        assert_eq!(sm.snapshot().state, PauseState::Indefinite);
     }
 }

@@ -27,7 +27,7 @@ use crate::transform::{
 use crate::updater::{ReleaseInfo, CURRENT_VERSION};
 use crate::win32::clipboard::{
     current_clipboard_seq, mark_capture_boundary, write_dib, write_dib_if_ready, write_files,
-    write_text, ClipboardWriteOutcome,
+    write_text, write_text_if_ready, ClipboardWriteOutcome,
 };
 use crate::win32::dcomp_backend;
 use crate::win32::ocr::OcrLanguageInfo;
@@ -617,6 +617,9 @@ impl Controller {
             return None;
         };
         self.pending_undo = deleted.clone();
+        if deleted.is_some() && self.pending_focus_clip_id == Some(id) {
+            self.pending_focus_clip_id = None;
+        }
         deleted
     }
 
@@ -1374,6 +1377,14 @@ impl Controller {
                 }
             }
             PauseChangeSource::TimerArmFailed => {
+                // Persist degraded PauseState::Indefinite so restart/wake can never
+                // unexpectedly auto-resume from a stale `Until` timestamp on disk.
+                let _ = persist_pause_state_to_config(
+                    &mut self.config,
+                    ev.state,
+                    Config::is_safe_mode(),
+                    |cfg| cfg.save_explicit(),
+                );
                 let msg = self.config.lang.text().pause_timer_failed;
                 if self.popup_visible {
                     self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
@@ -1456,6 +1467,7 @@ impl Controller {
         app: &AppWindow,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
+        self.cancel_pending_transform(app);
         let removed = self
             .db
             .lock()
@@ -1939,6 +1951,7 @@ impl Controller {
         self.section = target_section.to_string();
         self.preview_item = None;
         self.pending_focus_clip_id = None;
+        self.cancel_pending_transform(app);
         self.clear_notice(app);
         self.reload_from_db();
         self.apply_theme(app);
@@ -2231,10 +2244,34 @@ impl Controller {
         text: &str,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
+        self.paste_text_and_hide_inner(app, text, None, ctrl_rc);
+    }
+
+    pub fn paste_text_if_ready_and_hide(
+        &mut self,
+        app: &AppWindow,
+        text: &str,
+        expected_clip_seq: u32,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        self.paste_text_and_hide_inner(app, text, Some(expected_clip_seq), ctrl_rc);
+    }
+
+    fn paste_text_and_hide_inner(
+        &mut self,
+        app: &AppWindow,
+        text: &str,
+        expected_clip_seq: Option<u32>,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
         self.cancel_pending_transform(app);
         let my_paste_seq = self.next_paste_seq();
         let prev = self.prev_hwnd;
-        match write_text(text) {
+        let outcome = match expected_clip_seq {
+            Some(exp) => write_text_if_ready(text, exp, || true),
+            None => write_text(text),
+        };
+        match outcome {
             ClipboardWriteOutcome::Written(seq) => {
                 self.hide_popup_window(app);
                 self.spawn_paste_into_window(prev, seq, my_paste_seq, app.as_weak());
@@ -2243,7 +2280,11 @@ impl Controller {
                 let msg = self.config.lang.text().clipboard_copy_failed;
                 self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             }
-            ClipboardWriteOutcome::LostOwnership | ClipboardWriteOutcome::Cancelled => {
+            ClipboardWriteOutcome::Cancelled => {
+                // External clipboard write changed sequence before EmptyClipboard:
+                // abort cleanly without hiding popup or pasting over the user's newer copy.
+            }
+            ClipboardWriteOutcome::LostOwnership => {
                 self.hide_popup_window(app);
             }
         }
@@ -2345,8 +2386,8 @@ impl Controller {
 
     /// Pure stale-result check for async text transforms so stale background results
     /// are discarded whenever a newer transform starts, the popup hides, the page changes,
-    /// a different clip is previewed, a newer copy/paste ran (`paste_seq`), or the Rename
-    /// dialog is currently open.
+    /// a different clip is previewed, a newer copy/paste ran (`paste_seq`), an external
+    /// clipboard write occurred (`current_clip_seq`), or the Rename dialog is currently open.
     #[allow(clippy::too_many_arguments)]
     pub fn is_transform_result_current(
         res_seq: u64,
@@ -2355,6 +2396,7 @@ impl Controller {
         page: &str,
         preview_clip_id: Option<i64>,
         current_paste_seq: u64,
+        current_clip_seq: u32,
         rename_open: bool,
         target: &TransformTarget,
     ) -> bool {
@@ -2366,8 +2408,13 @@ impl Controller {
                 page == "preview" && preview_clip_id == Some(*clip_id)
             }
             TransformTarget::EditorChain => page == "editor",
-            TransformTarget::ContextPaste { paste_seq } => {
-                page == "list" && *paste_seq == current_paste_seq
+            TransformTarget::ContextPaste {
+                paste_seq,
+                expected_clip_seq,
+            } => {
+                page == "list"
+                    && *paste_seq == current_paste_seq
+                    && *expected_clip_seq == current_clip_seq
             }
         }
     }
@@ -2381,6 +2428,7 @@ impl Controller {
         let page = app.get_page().to_string();
         let preview_id = self.preview_item.as_ref().map(|r| r.id);
         let current_paste_seq = self.paste_seq.load(Ordering::SeqCst);
+        let current_clip_seq = current_clipboard_seq();
         let rename_open = app.get_active_overlay().as_str() == "rename";
         if !Self::is_transform_result_current(
             res.req_seq,
@@ -2389,6 +2437,7 @@ impl Controller {
             &page,
             preview_id,
             current_paste_seq,
+            current_clip_seq,
             rename_open,
             &res.target,
         ) {
@@ -2430,10 +2479,17 @@ impl Controller {
                     }
                 }
             }
-            TransformTarget::ContextPaste { .. } => {
+            TransformTarget::ContextPaste {
+                expected_clip_seq, ..
+            } => {
                 match res.output {
                     Ok(transformed) => {
-                        self.paste_text_and_hide(app, &transformed, ctrl_rc);
+                        self.paste_text_if_ready_and_hide(
+                            app,
+                            &transformed,
+                            expected_clip_seq,
+                            ctrl_rc,
+                        );
                     }
                     Err(err) => {
                         let msg = self.transform_error_message(err);
@@ -2812,6 +2868,7 @@ impl Controller {
     pub fn open_preview_for(&mut self, app: &AppWindow, rec: ClipRecord) {
         self.clear_editor_ocr_state(app);
         self.cancel_pending_transform(app);
+        self.pending_focus_clip_id = None;
         self.view_mut().scroll_y = app.get_list_scroll_y();
         let lang = self.config.lang;
         let now = Database::now_secs();
@@ -3122,6 +3179,7 @@ mod tests {
             "preview",
             Some(42),
             10,
+            77,
             false,
             &preview_target
         ));
@@ -3132,6 +3190,7 @@ mod tests {
             "preview",
             Some(42),
             10,
+            77,
             false,
             &preview_target
         ));
@@ -3142,6 +3201,7 @@ mod tests {
             "preview",
             Some(42),
             10,
+            77,
             false,
             &preview_target
         ));
@@ -3152,6 +3212,7 @@ mod tests {
             "list",
             Some(42),
             10,
+            77,
             false,
             &preview_target
         ));
@@ -3162,6 +3223,7 @@ mod tests {
             "preview",
             Some(99),
             10,
+            77,
             false,
             &preview_target
         ));
@@ -3173,6 +3235,7 @@ mod tests {
             "preview",
             Some(42),
             10,
+            77,
             true,
             &preview_target
         ));
@@ -3185,6 +3248,7 @@ mod tests {
             "editor",
             Some(42),
             10,
+            77,
             false,
             &editor_target
         ));
@@ -3195,11 +3259,15 @@ mod tests {
             "preview",
             Some(42),
             10,
+            77,
             false,
             &editor_target
         ));
 
-        let ctx_target = TransformTarget::ContextPaste { paste_seq: 10 };
+        let ctx_target = TransformTarget::ContextPaste {
+            paste_seq: 10,
+            expected_clip_seq: 77,
+        };
         assert!(Controller::is_transform_result_current(
             9,
             9,
@@ -3207,6 +3275,19 @@ mod tests {
             "list",
             None,
             10,
+            77,
+            false,
+            &ctx_target
+        ));
+        // External clipboard write or search-box Ctrl+C changes clipboard sequence -> MUST discard!
+        assert!(!Controller::is_transform_result_current(
+            9,
+            9,
+            true,
+            "list",
+            None,
+            10,
+            78,
             false,
             &ctx_target
         ));
@@ -3218,6 +3299,7 @@ mod tests {
             "list",
             None,
             11,
+            77,
             false,
             &ctx_target
         ));
@@ -3229,6 +3311,7 @@ mod tests {
             "list",
             None,
             10,
+            77,
             true,
             &ctx_target
         ));
@@ -3239,6 +3322,7 @@ mod tests {
             "settings",
             None,
             10,
+            77,
             false,
             &ctx_target
         ));
@@ -3987,5 +4071,90 @@ mod tests {
             before_modal,
             "Repeated Ctrl+Enter must never leak a newline into Editor TextEdit"
         );
+
+        // === Real Controller regressions for P1/P2 fixes ===
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(
+            Database::open(&dir.path().join("h.db"), &dir.path().join("img")).unwrap(),
+        ));
+        let (id_a, id_b) = {
+            let d = db.lock().unwrap();
+            let a = d.insert_text("clip alpha", "Notepad").unwrap();
+            d.toggle_pin(a).unwrap();
+            let b = d.insert_text("clip beta", "Notepad").unwrap();
+            (a, b)
+        };
+        let cfg = Config::default();
+        let policy = RuntimePolicy::from_config(&cfg, false);
+        let lifecycle = ImageLifecycle::new();
+        let paste_err_box: PasteErrorMailbox = Arc::new(Mutex::new(VecDeque::new()));
+        let ctrl_rc = Rc::new(RefCell::new(Controller::new(
+            cfg,
+            Arc::clone(&db),
+            ServiceHandle::noop(),
+            policy,
+            lifecycle,
+            paste_err_box,
+        )));
+
+        // 1. P2: pending_focus_clip_id cleared on delete_clip_for_undo AND on open_preview_for
+        {
+            let mut c = ctrl_rc.borrow_mut();
+            let rec_a = c.load_full_record(id_a).expect("rec a");
+            let rec_b = c.load_full_record(id_b).expect("rec b");
+            c.open_preview_for(&app, rec_a);
+            c.pending_focus_clip_id = Some(id_a);
+            // Opening a new preview must clear stale pending_focus_clip_id
+            c.open_preview_for(&app, rec_b);
+            assert_eq!(c.pending_focus_clip_id, None);
+
+            // Rename -> Delete -> Undo: deleting clip must clear its pending_focus_clip_id
+            c.pending_focus_clip_id = Some(id_a);
+            assert!(c.delete_clip_for_undo(id_a).is_some());
+            assert_eq!(c.pending_focus_clip_id, None);
+            assert!(matches!(c.restore_pending_undo(), Some(Ok(_))));
+        }
+
+        // 2. P1: clear_unpinned_items and open_popup cancel pending background transforms
+        {
+            let mut c = ctrl_rc.borrow_mut();
+            let seq_before = c.transform_seq;
+            app.set_transform_busy(true);
+            c.clear_unpinned_items(&app, &ctrl_rc);
+            assert_ne!(c.transform_seq, seq_before);
+            assert!(!app.get_transform_busy());
+
+            let seq_before_open = c.transform_seq;
+            app.set_transform_busy(true);
+            c.open_popup(&app, "history", &ctrl_rc);
+            assert_ne!(c.transform_seq, seq_before_open);
+            assert!(!app.get_transform_busy());
+            c.focus_timer.stop();
+        }
+
+        // 3. P2: TimerArmFailed persists PauseState::Indefinite over stale Until on disk
+        {
+            let cfg_path = dir.path().join("config.toml");
+            let mut cfg_disk = Config::default();
+            cfg_disk.set_persisted_pause_state(PauseState::Until(2_000));
+            cfg_disk.save_to(&cfg_path).unwrap();
+
+            let saved = persist_pause_state_to_config(
+                &mut cfg_disk,
+                PauseState::Indefinite,
+                false,
+                |c| c.save_to(&cfg_path),
+            );
+            assert!(saved);
+            assert_eq!(cfg_disk.persisted_pause_state(), PauseState::Indefinite);
+
+            let reloaded = Config::load_checked_from(&cfg_path, None).config;
+            assert_eq!(reloaded.persisted_pause_state(), PauseState::Indefinite);
+            // Restarting well past the old `Until(2_000)` timestamp stays Indefinite (never auto-resumes)
+            let (startup_state, expired) =
+                resolve_startup_pause_state(reloaded.persisted_pause_state(), 9_999);
+            assert_eq!(startup_state, PauseState::Indefinite);
+            assert!(!expired);
+        }
     }
 }

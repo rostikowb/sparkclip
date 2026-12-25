@@ -611,6 +611,7 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
                 if app.get_page().as_str() == "preview" {
                     c.clear_editor_ocr_state(&app);
                     c.preview_item = None;
+                    c.pending_focus_clip_id = None;
                     app.set_page("list".into());
                 }
                 c.render_current_section(&app);
@@ -1175,7 +1176,7 @@ fn register_preview_editor_and_tools_callbacks(
             let Some(kind) = TransformKind::from_str(kind_s.as_str()) else {
                 return;
             };
-            let (clip_id, src_text, paste_seq) = {
+            let (clip_id, src_text, paste_seq, expected_clip_seq) = {
                 let c = ctrl.borrow();
                 let found = if idx < 0 {
                     c.preview_item
@@ -1194,10 +1195,14 @@ fn register_preview_editor_and_tools_callbacks(
                     clip_id,
                     src_text,
                     c.paste_seq.load(std::sync::atomic::Ordering::SeqCst),
+                    current_clipboard_seq(),
                 )
             };
             let target = if paste_directly {
-                TransformTarget::ContextPaste { paste_seq }
+                TransformTarget::ContextPaste {
+                    paste_seq,
+                    expected_clip_seq,
+                }
             } else {
                 TransformTarget::PreviewToEditor {
                     original_text: src_text.clone(),
@@ -1294,17 +1299,21 @@ fn register_context_menu_callbacks(
                     (
                         r.text_content,
                         c.paste_seq.load(std::sync::atomic::Ordering::SeqCst),
+                        current_clipboard_seq(),
                     )
                 })
             };
-            if let Some((text, paste_seq)) = src {
+            if let Some((text, paste_seq, expected_clip_seq)) = src {
                 ctrl.borrow_mut().start_transform(
                     &app,
                     &ctrl,
                     &transform_mailbox,
                     text,
                     kind,
-                    TransformTarget::ContextPaste { paste_seq },
+                    TransformTarget::ContextPaste {
+                        paste_seq,
+                        expected_clip_seq,
+                    },
                 );
             }
         }

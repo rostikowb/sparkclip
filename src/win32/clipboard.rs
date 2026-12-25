@@ -329,11 +329,51 @@ unsafe fn read_hdrop() -> Option<Vec<String>> {
     }
 }
 
+#[inline]
+pub(crate) fn guarded_write_still_valid(
+    is_still_current: bool,
+    expected_seq: Option<u32>,
+    actual_seq: u32,
+) -> bool {
+    is_still_current && expected_seq.is_none_or(|exp| actual_seq == exp)
+}
+
 pub fn write_text(text: &str) -> ClipboardWriteOutcome {
+    write_text_inner(text, None, || true)
+}
+
+/// Writes text ONLY if `is_still_current()` remains true AND the clipboard sequence
+/// still matches `expected_seq` inside both `CLIPBOARD_WRITE_LOCK` and `OpenClipboard()`.
+pub fn write_text_if_ready(
+    text: &str,
+    expected_seq: u32,
+    is_still_current: impl Fn() -> bool,
+) -> ClipboardWriteOutcome {
+    write_text_inner(text, Some(expected_seq), is_still_current)
+}
+
+fn write_text_inner(
+    text: &str,
+    expected_seq: Option<u32>,
+    is_still_current: impl Fn() -> bool,
+) -> ClipboardWriteOutcome {
     let _write_lock = CLIPBOARD_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_still_current() {
+        return ClipboardWriteOutcome::Cancelled;
+    }
     let owner = service_hwnd();
     if !open_clipboard_with_retry(owner) {
         return ClipboardWriteOutcome::Failed;
+    }
+    if !guarded_write_still_valid(
+        is_still_current(),
+        expected_seq,
+        unsafe { GetClipboardSequenceNumber() },
+    ) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        return ClipboardWriteOutcome::Cancelled;
     }
     let guard = SelfWriteGuard::begin();
     let pre_seq = unsafe {
@@ -402,9 +442,11 @@ fn write_dib_inner(
     if !open_clipboard_with_retry(owner) {
         return ClipboardWriteOutcome::Failed;
     }
-    if !is_still_current()
-        || expected_seq.is_some_and(|exp| unsafe { GetClipboardSequenceNumber() } != exp)
-    {
+    if !guarded_write_still_valid(
+        is_still_current(),
+        expected_seq,
+        unsafe { GetClipboardSequenceNumber() },
+    ) {
         unsafe {
             let _ = CloseClipboard();
         }
@@ -564,5 +606,29 @@ mod tests {
         assert_eq!(advance_boundary(Some(101), 100), Some(101));
         assert_eq!(advance_boundary(Some(u32::MAX), 0), Some(0));
         assert_eq!(advance_boundary(Some(0), u32::MAX), Some(0));
+    }
+
+    #[test]
+    fn guarded_text_write_cancels_on_stale_sequence_or_cancelled_predicate() {
+        assert!(guarded_write_still_valid(true, None, 42));
+        assert!(guarded_write_still_valid(true, Some(42), 42));
+        assert!(!guarded_write_still_valid(true, Some(42), 43));
+        assert!(!guarded_write_still_valid(false, Some(42), 42));
+        assert!(!guarded_write_still_valid(false, None, 42));
+
+        // Predicate false -> cancels before even opening the OS clipboard.
+        assert_eq!(
+            write_text_if_ready("stale", 0, || false),
+            ClipboardWriteOutcome::Cancelled
+        );
+
+        // Stale sequence -> cancels inside OpenClipboard without modifying clipboard seq.
+        let seq_before = current_clipboard_seq();
+        let stale_seq = seq_before.wrapping_add(12_345);
+        assert_eq!(
+            write_text_if_ready("stale-seq-payload", stale_seq, || true),
+            ClipboardWriteOutcome::Cancelled
+        );
+        assert_eq!(current_clipboard_seq(), seq_before);
     }
 }

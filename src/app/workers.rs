@@ -96,6 +96,7 @@ pub enum TransformTarget {
     EditorChain,
     ContextPaste {
         paste_seq: u64,
+        expected_clip_seq: u32,
     },
 }
 
