@@ -6,6 +6,7 @@ use crate::storage::image_lifecycle::ImageLifecycle;
 use crate::storage::images::{
     compute_image_hash, dib_to_rgba, image_paths_for_hash, save_rgba_image_with_hash,
 };
+use crate::transform::TransformError;
 use crate::updater::ReleaseInfo;
 use crate::win32::clipboard::{read_clipboard, ClipboardPayload};
 use crate::win32::ocr::OcrRunOutput;
@@ -57,6 +58,11 @@ pub enum HotkeyUiEvent {
         result: Result<(), HotkeyError>,
         restore_error: Option<HotkeyError>,
     },
+    MainCommitted {
+        req_id: u64,
+        hotkey: String,
+        committed: bool,
+    },
     MainAborted {
         req_id: u64,
         previous: String,
@@ -87,14 +93,16 @@ pub enum TransformTarget {
         clip_id: i64,
     },
     EditorChain,
-    ContextPaste,
+    ContextPaste {
+        paste_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct TransformUiResult {
     pub req_seq: u64,
     pub target: TransformTarget,
-    pub output: Option<String>,
+    pub output: Result<String, TransformError>,
 }
 
 #[derive(Debug, Clone)]
@@ -513,6 +521,20 @@ fn spawn_ui_bridge(
                                         previous,
                                         result,
                                         restore_error,
+                                    });
+                                }
+                                app.invoke_section_changed("__hotkey_event".into());
+                            }
+                            ServiceEvent::MainHotkeyCommitted {
+                                req_id,
+                                hotkey,
+                                committed,
+                            } => {
+                                if let Ok(mut q) = hk_box.lock() {
+                                    q.push_back(HotkeyUiEvent::MainCommitted {
+                                        req_id,
+                                        hotkey,
+                                        committed,
                                     });
                                 }
                                 app.invoke_section_changed("__hotkey_event".into());

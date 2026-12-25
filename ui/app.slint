@@ -370,10 +370,14 @@ export component AppWindow inherits Window {
                 return accept;
             }
 
-            // While modal dialog or popup menu is open, ignore background hotkeys
+            // While modal dialog or popup menu is open, block background hotkeys and prevent
+            // keystrokes from leaking into underlying inputs (e.g. Editor TextEdit or search box).
             if root.active-overlay != "" {
                 if root.active-overlay == "rename" {
                     if ev.text == Key.Return && !ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta {
+                        if ev.repeat {
+                            return accept;
+                        }
                         if !rename-overlay.input-focused {
                             root.save-rename(root.rename-clip-id, root.rename-draft);
                             return accept;
@@ -383,20 +387,25 @@ export component AppWindow inherits Window {
                     if ev.text == Key.Tab || ev.text == Key.Backtab {
                         return accept;
                     }
-                    return reject;
+                    if rename-overlay.input-focused {
+                        return reject;
+                    }
+                    return accept;
                 }
-                if ev.text == Key.F10 {
+                if ev.text == Key.F10
+                    && root.active-overlay != "confirm-clear"
+                    && root.active-overlay != "confirm-ocr-overwrite"
+                {
                     root.active-overlay = "";
                     root.context-clip-id = "";
                     root.focus-search();
-                    return accept;
                 }
-                return reject;
+                return accept;
             }
 
             // Editor shortcuts
             if root.page == "editor" {
-                if ev.modifiers.control && ev.text == Key.Return && !root.transform-busy && !root.ocr-busy {
+                if ev.modifiers.control && ev.text == Key.Return && !ev.repeat && !root.transform-busy && !root.ocr-busy {
                     root.paste-edited(root.editor-text);
                     return accept;
                 }
@@ -415,7 +424,9 @@ export component AppWindow inherits Window {
                     return accept;
                 }
                 if ev.text == Key.Return {
-                    root.paste-clip(root.selected-index, ev.modifiers.shift);
+                    if !ev.repeat {
+                        root.paste-clip(root.selected-index, ev.modifiers.shift);
+                    }
                     return accept;
                 }
                 if ev.text == Key.Delete {
@@ -578,12 +589,14 @@ export component AppWindow inherits Window {
                 return accept;
             }
 
-            // Enter / Shift+Enter
+            // Enter / Shift+Enter (ignore key auto-repeat so holding Enter after Rename save never pastes)
             if ev.text == Key.Return {
-                if root.is-picker {
-                    root.paste-current-glyph();
-                } else if root.clips.length > 0 {
-                    root.paste-clip(root.selected-index, ev.modifiers.shift);
+                if !ev.repeat {
+                    if root.is-picker {
+                        root.paste-current-glyph();
+                    } else if root.clips.length > 0 {
+                        root.paste-clip(root.selected-index, ev.modifiers.shift);
+                    }
                 }
                 return accept;
             }

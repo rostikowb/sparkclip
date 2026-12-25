@@ -384,6 +384,13 @@ pub fn score_ocr_readability(text: &str) -> i64 {
             {
                 // Allow valid internal apostrophe / hyphen in contractions and compound words
                 // (e.g. "don't", "комп'ютер", "полум'я", "co-op").
+            } else if matches!(c, ',' | '.')
+                && i > 0
+                && i + 1 < base_chars.len()
+                && is_ocr_digit(base_chars[i - 1])
+                && is_ocr_digit(base_chars[i + 1])
+            {
+                // Allow decimal and thousands separators between digits (e.g. "19,99", "1,234.56").
             } else {
                 internal_bad += 1;
             }
@@ -786,6 +793,18 @@ mod tests {
         assert!(score_ocr_readability(short_clean) > score_ocr_readability(long_garble));
         assert!(score_ocr_readability(short_clean) > 0);
         assert!(score_ocr_readability(long_garble) < 0);
+    }
+
+    #[test]
+    fn readability_allows_decimal_and_thousands_separators_between_digits() {
+        assert!(score_ocr_readability("Total 19,99") > score_ocr_readability("I"));
+        assert!(score_ocr_readability("Total 19,99") > 50);
+        assert!(score_ocr_readability("Price: 12.50") > score_ocr_readability("I"));
+        assert!(score_ocr_readability("1,234.56") > score_ocr_readability("I"));
+        assert!(score_ocr_readability("19,99") > score_ocr_readability("I"));
+        // Malformed double-dot / mixed alpha-digit garble remains penalized
+        assert!(score_ocr_readability("19..99") < 0);
+        assert!(score_ocr_readability("40M)'") < 0);
     }
 
     #[test]

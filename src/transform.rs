@@ -2,6 +2,15 @@ use std::collections::HashSet;
 
 pub const HEAVY_TRANSFORM_THRESHOLD_BYTES: usize = 32 * 1024;
 const MAX_JSON_DEPTH: usize = 512;
+/// Maximum output size (bytes) permitted for `JsonPretty` formatting so deeply nested
+/// pathological JSON payloads cannot expand into hundreds of megabytes of indentation.
+pub const MAX_JSON_PRETTY_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformError {
+    InvalidInput,
+    OutputTooLarge,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransformKind {
@@ -250,6 +259,8 @@ fn flush_pct_run(out: &mut String, decoded: &mut Vec<u8>, raw_tokens: &mut Vec<&
 /// Decodes percent-encoded UTF-8 text locally:
 /// - `+` is decoded as a single space (`' '`) for query-string compatibility.
 /// - Valid `%XX` sequences forming valid UTF-8 are decoded.
+/// - `%00` is preserved verbatim so decoding never injects an embedded NUL byte that would
+///   silently truncate text on the Windows clipboard (`CF_UNICODETEXT`).
 /// - Malformed `%` sequences (incomplete `%`, non-hex `%ZZ`, or invalid UTF-8 bytes like `%FF`)
 ///   are preserved verbatim without failing or corrupting surrounding text.
 fn url_decode(text: &str) -> String {
@@ -264,8 +275,14 @@ fn url_decode(text: &str) -> String {
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
         {
-            decoded.push((hi << 4) | lo);
-            raw_tokens.push(&text[i..i + 3]);
+            let byte = (hi << 4) | lo;
+            if byte == 0 {
+                flush_pct_run(&mut out, &mut decoded, &mut raw_tokens);
+                out.push_str(&text[i..i + 3]);
+            } else {
+                decoded.push(byte);
+                raw_tokens.push(&text[i..i + 3]);
+            }
             i += 3;
             continue;
         }
@@ -542,29 +559,68 @@ fn scan_json_number<'a>(src: &'a str, pos: &mut usize) -> Option<&'a str> {
     Some(&src[start..i])
 }
 
-fn push_indent(out: &mut String, depth: usize) {
+fn try_push_char(out: &mut String, ch: char, max_bytes: Option<usize>) -> Result<(), TransformError> {
+    if let Some(limit) = max_bytes
+        && out.len().saturating_add(ch.len_utf8()) > limit
+    {
+        return Err(TransformError::OutputTooLarge);
+    }
+    out.push(ch);
+    Ok(())
+}
+
+fn try_push_str(out: &mut String, s: &str, max_bytes: Option<usize>) -> Result<(), TransformError> {
+    if let Some(limit) = max_bytes
+        && out.len().saturating_add(s.len()) > limit
+    {
+        return Err(TransformError::OutputTooLarge);
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+fn try_push_indent(
+    out: &mut String,
+    depth: usize,
+    max_bytes: Option<usize>,
+) -> Result<(), TransformError> {
+    let indent_bytes = depth.saturating_mul(2);
+    if let Some(limit) = max_bytes
+        && out.len().saturating_add(indent_bytes) > limit
+    {
+        return Err(TransformError::OutputTooLarge);
+    }
     for _ in 0..depth {
         out.push_str("  ");
     }
+    Ok(())
 }
 
 /// Validates RFC 8259 JSON (object or array root) and optionally formats it losslessly
 /// without altering key order, duplicate keys, numeric literals, escape sequences,
-/// or whitespace inside strings.
-fn process_json_lossless(text: &str, mode: JsonFormatMode) -> Option<String> {
+/// or whitespace inside strings. Enforces `max_output_bytes` during pretty formatting
+/// so deeply nested payloads cannot expand unboundedly in memory.
+fn process_json_lossless(
+    text: &str,
+    mode: JsonFormatMode,
+    max_output_bytes: Option<usize>,
+) -> Result<String, TransformError> {
     let bytes = text.as_bytes();
     let mut pos = 0usize;
     skip_json_ws(bytes, &mut pos);
 
     // SparkClip treats only JSON objects and arrays as JSON clips.
     if !matches!(bytes.get(pos), Some(b'{' | b'[')) {
-        return None;
+        return Err(TransformError::InvalidInput);
     }
 
     let mut out = match mode {
         JsonFormatMode::ValidateOnly => String::new(),
         JsonFormatMode::Minify => String::with_capacity(text.len()),
-        JsonFormatMode::Pretty(_) => String::with_capacity(text.len() + text.len() / 4),
+        JsonFormatMode::Pretty(_) => {
+            let cap = text.len().saturating_add(text.len() / 4);
+            String::with_capacity(max_output_bytes.map_or(cap, |lim| cap.min(lim)))
+        }
     };
     let mut stack: Vec<JsonFrame> = Vec::with_capacity(16);
     let mut expect = JsonExpect::Value;
@@ -581,41 +637,45 @@ fn process_json_lossless(text: &str, mode: JsonFormatMode) -> Option<String> {
         skip_json_ws(bytes, &mut pos);
         match expect {
             JsonExpect::Done => {
-                return if pos == bytes.len() { Some(out) } else { None };
+                return if pos == bytes.len() {
+                    Ok(out)
+                } else {
+                    Err(TransformError::InvalidInput)
+                };
             }
             JsonExpect::ObjectKeyOrEnd => {
                 if bytes.get(pos) == Some(&b'}') {
                     pos += 1;
-                    stack.pop()?;
+                    stack.pop().ok_or(TransformError::InvalidInput)?;
                     if !matches!(mode, JsonFormatMode::ValidateOnly) {
-                        out.push('}');
+                        try_push_char(&mut out, '}', max_output_bytes)?;
                     }
                     expect = after_value(&stack);
                 } else if bytes.get(pos) == Some(&b'"') {
-                    let key = scan_json_string(text, &mut pos)?;
+                    let key = scan_json_string(text, &mut pos).ok_or(TransformError::InvalidInput)?;
                     match mode {
                         JsonFormatMode::ValidateOnly => {}
-                        JsonFormatMode::Minify => out.push_str(key),
+                        JsonFormatMode::Minify => try_push_str(&mut out, key, max_output_bytes)?,
                         JsonFormatMode::Pretty(eol) => {
-                            out.push_str(eol);
-                            push_indent(&mut out, stack.len());
-                            out.push_str(key);
+                            try_push_str(&mut out, eol, max_output_bytes)?;
+                            try_push_indent(&mut out, stack.len(), max_output_bytes)?;
+                            try_push_str(&mut out, key, max_output_bytes)?;
                         }
                     }
                     expect = JsonExpect::ObjectColon;
                 } else {
-                    return None;
+                    return Err(TransformError::InvalidInput);
                 }
             }
             JsonExpect::ObjectColon => {
                 if bytes.get(pos) != Some(&b':') {
-                    return None;
+                    return Err(TransformError::InvalidInput);
                 }
                 pos += 1;
                 match mode {
                     JsonFormatMode::ValidateOnly => {}
-                    JsonFormatMode::Minify => out.push(':'),
-                    JsonFormatMode::Pretty(_) => out.push_str(": "),
+                    JsonFormatMode::Minify => try_push_char(&mut out, ':', max_output_bytes)?,
+                    JsonFormatMode::Pretty(_) => try_push_str(&mut out, ": ", max_output_bytes)?,
                 }
                 expect = JsonExpect::Value;
             }
@@ -623,36 +683,36 @@ fn process_json_lossless(text: &str, mode: JsonFormatMode) -> Option<String> {
                 if bytes.get(pos) == Some(&b',') {
                     pos += 1;
                     skip_json_ws(bytes, &mut pos);
-                    let key = scan_json_string(text, &mut pos)?;
+                    let key = scan_json_string(text, &mut pos).ok_or(TransformError::InvalidInput)?;
                     match mode {
                         JsonFormatMode::ValidateOnly => {}
                         JsonFormatMode::Minify => {
-                            out.push(',');
-                            out.push_str(key);
+                            try_push_char(&mut out, ',', max_output_bytes)?;
+                            try_push_str(&mut out, key, max_output_bytes)?;
                         }
                         JsonFormatMode::Pretty(eol) => {
-                            out.push(',');
-                            out.push_str(eol);
-                            push_indent(&mut out, stack.len());
-                            out.push_str(key);
+                            try_push_char(&mut out, ',', max_output_bytes)?;
+                            try_push_str(&mut out, eol, max_output_bytes)?;
+                            try_push_indent(&mut out, stack.len(), max_output_bytes)?;
+                            try_push_str(&mut out, key, max_output_bytes)?;
                         }
                     }
                     expect = JsonExpect::ObjectColon;
                 } else if bytes.get(pos) == Some(&b'}') {
                     pos += 1;
-                    stack.pop()?;
+                    stack.pop().ok_or(TransformError::InvalidInput)?;
                     match mode {
                         JsonFormatMode::ValidateOnly => {}
-                        JsonFormatMode::Minify => out.push('}'),
+                        JsonFormatMode::Minify => try_push_char(&mut out, '}', max_output_bytes)?,
                         JsonFormatMode::Pretty(eol) => {
-                            out.push_str(eol);
-                            push_indent(&mut out, stack.len());
-                            out.push('}');
+                            try_push_str(&mut out, eol, max_output_bytes)?;
+                            try_push_indent(&mut out, stack.len(), max_output_bytes)?;
+                            try_push_char(&mut out, '}', max_output_bytes)?;
                         }
                     }
                     expect = after_value(&stack);
                 } else {
-                    return None;
+                    return Err(TransformError::InvalidInput);
                 }
             }
             JsonExpect::ArrayCommaOrEnd => {
@@ -660,116 +720,116 @@ fn process_json_lossless(text: &str, mode: JsonFormatMode) -> Option<String> {
                     pos += 1;
                     match mode {
                         JsonFormatMode::ValidateOnly => {}
-                        JsonFormatMode::Minify => out.push(','),
+                        JsonFormatMode::Minify => try_push_char(&mut out, ',', max_output_bytes)?,
                         JsonFormatMode::Pretty(eol) => {
-                            out.push(',');
-                            out.push_str(eol);
-                            push_indent(&mut out, stack.len());
+                            try_push_char(&mut out, ',', max_output_bytes)?;
+                            try_push_str(&mut out, eol, max_output_bytes)?;
+                            try_push_indent(&mut out, stack.len(), max_output_bytes)?;
                         }
                     }
                     expect = JsonExpect::Value;
                 } else if bytes.get(pos) == Some(&b']') {
                     pos += 1;
-                    stack.pop()?;
+                    stack.pop().ok_or(TransformError::InvalidInput)?;
                     match mode {
                         JsonFormatMode::ValidateOnly => {}
-                        JsonFormatMode::Minify => out.push(']'),
+                        JsonFormatMode::Minify => try_push_char(&mut out, ']', max_output_bytes)?,
                         JsonFormatMode::Pretty(eol) => {
-                            out.push_str(eol);
-                            push_indent(&mut out, stack.len());
-                            out.push(']');
+                            try_push_str(&mut out, eol, max_output_bytes)?;
+                            try_push_indent(&mut out, stack.len(), max_output_bytes)?;
+                            try_push_char(&mut out, ']', max_output_bytes)?;
                         }
                     }
                     expect = after_value(&stack);
                 } else {
-                    return None;
+                    return Err(TransformError::InvalidInput);
                 }
             }
             JsonExpect::ArrayValueOrEnd | JsonExpect::Value => {
                 if matches!(expect, JsonExpect::ArrayValueOrEnd) {
                     if bytes.get(pos) == Some(&b']') {
                         pos += 1;
-                        stack.pop()?;
+                        stack.pop().ok_or(TransformError::InvalidInput)?;
                         if !matches!(mode, JsonFormatMode::ValidateOnly) {
-                            out.push(']');
+                            try_push_char(&mut out, ']', max_output_bytes)?;
                         }
                         expect = after_value(&stack);
                         continue;
                     }
                     if let JsonFormatMode::Pretty(eol) = mode {
-                        out.push_str(eol);
-                        push_indent(&mut out, stack.len());
+                        try_push_str(&mut out, eol, max_output_bytes)?;
+                        try_push_indent(&mut out, stack.len(), max_output_bytes)?;
                     }
                 }
 
-                match *bytes.get(pos)? {
+                match *bytes.get(pos).ok_or(TransformError::InvalidInput)? {
                     b'{' => {
                         if stack.len() >= MAX_JSON_DEPTH {
-                            return None;
+                            return Err(TransformError::InvalidInput);
                         }
                         pos += 1;
                         if !matches!(mode, JsonFormatMode::ValidateOnly) {
-                            out.push('{');
+                            try_push_char(&mut out, '{', max_output_bytes)?;
                         }
                         stack.push(JsonFrame::Object);
                         expect = JsonExpect::ObjectKeyOrEnd;
                     }
                     b'[' => {
                         if stack.len() >= MAX_JSON_DEPTH {
-                            return None;
+                            return Err(TransformError::InvalidInput);
                         }
                         pos += 1;
                         if !matches!(mode, JsonFormatMode::ValidateOnly) {
-                            out.push('[');
+                            try_push_char(&mut out, '[', max_output_bytes)?;
                         }
                         stack.push(JsonFrame::Array);
                         expect = JsonExpect::ArrayValueOrEnd;
                     }
                     b'"' => {
-                        let s = scan_json_string(text, &mut pos)?;
+                        let s = scan_json_string(text, &mut pos).ok_or(TransformError::InvalidInput)?;
                         if !matches!(mode, JsonFormatMode::ValidateOnly) {
-                            out.push_str(s);
+                            try_push_str(&mut out, s, max_output_bytes)?;
                         }
                         expect = after_value(&stack);
                     }
                     b'-' | b'0'..=b'9' => {
-                        let num = scan_json_number(text, &mut pos)?;
+                        let num = scan_json_number(text, &mut pos).ok_or(TransformError::InvalidInput)?;
                         if !matches!(mode, JsonFormatMode::ValidateOnly) {
-                            out.push_str(num);
+                            try_push_str(&mut out, num, max_output_bytes)?;
                         }
                         expect = after_value(&stack);
                     }
                     b't' => {
                         if !text[pos..].starts_with("true") {
-                            return None;
+                            return Err(TransformError::InvalidInput);
                         }
                         pos += 4;
                         if !matches!(mode, JsonFormatMode::ValidateOnly) {
-                            out.push_str("true");
+                            try_push_str(&mut out, "true", max_output_bytes)?;
                         }
                         expect = after_value(&stack);
                     }
                     b'f' => {
                         if !text[pos..].starts_with("false") {
-                            return None;
+                            return Err(TransformError::InvalidInput);
                         }
                         pos += 5;
                         if !matches!(mode, JsonFormatMode::ValidateOnly) {
-                            out.push_str("false");
+                            try_push_str(&mut out, "false", max_output_bytes)?;
                         }
                         expect = after_value(&stack);
                     }
                     b'n' => {
                         if !text[pos..].starts_with("null") {
-                            return None;
+                            return Err(TransformError::InvalidInput);
                         }
                         pos += 4;
                         if !matches!(mode, JsonFormatMode::ValidateOnly) {
-                            out.push_str("null");
+                            try_push_str(&mut out, "null", max_output_bytes)?;
                         }
                         expect = after_value(&stack);
                     }
-                    _ => return None,
+                    _ => return Err(TransformError::InvalidInput),
                 }
             }
         }
@@ -777,31 +837,40 @@ fn process_json_lossless(text: &str, mode: JsonFormatMode) -> Option<String> {
 }
 
 pub fn is_valid_json(text: &str) -> bool {
-    process_json_lossless(text, JsonFormatMode::ValidateOnly).is_some()
+    process_json_lossless(text, JsonFormatMode::ValidateOnly, None).is_ok()
 }
 
-pub fn apply_transform(text: &str, kind: TransformKind) -> Option<String> {
+pub fn apply_transform_checked(text: &str, kind: TransformKind) -> Result<String, TransformError> {
     match kind {
-        TransformKind::TrimClean => Some(transform_trim_clean(text)),
-        TransformKind::RemoveDuplicateLines => Some(transform_remove_duplicate_lines(text)),
-        TransformKind::RemoveEmptyLines => Some(transform_remove_empty_lines(text)),
-        TransformKind::SortLinesAsc => Some(transform_sort_lines(text, false)),
-        TransformKind::SortLinesDesc => Some(transform_sort_lines(text, true)),
-        TransformKind::JoinLines => Some(transform_join_lines(text)),
-        TransformKind::Uppercase => Some(text.to_uppercase()),
-        TransformKind::Lowercase => Some(text.to_lowercase()),
-        TransformKind::CamelCase => Some(transform_case(text, CaseStyle::Camel)),
-        TransformKind::PascalCase => Some(transform_case(text, CaseStyle::Pascal)),
-        TransformKind::SnakeCase => Some(transform_case(text, CaseStyle::Snake)),
-        TransformKind::KebabCase => Some(transform_case(text, CaseStyle::Kebab)),
-        TransformKind::UrlEncode => Some(url_encode(text)),
-        TransformKind::UrlDecode => Some(url_decode(text)),
+        TransformKind::TrimClean => Ok(transform_trim_clean(text)),
+        TransformKind::RemoveDuplicateLines => Ok(transform_remove_duplicate_lines(text)),
+        TransformKind::RemoveEmptyLines => Ok(transform_remove_empty_lines(text)),
+        TransformKind::SortLinesAsc => Ok(transform_sort_lines(text, false)),
+        TransformKind::SortLinesDesc => Ok(transform_sort_lines(text, true)),
+        TransformKind::JoinLines => Ok(transform_join_lines(text)),
+        TransformKind::Uppercase => Ok(text.to_uppercase()),
+        TransformKind::Lowercase => Ok(text.to_lowercase()),
+        TransformKind::CamelCase => Ok(transform_case(text, CaseStyle::Camel)),
+        TransformKind::PascalCase => Ok(transform_case(text, CaseStyle::Pascal)),
+        TransformKind::SnakeCase => Ok(transform_case(text, CaseStyle::Snake)),
+        TransformKind::KebabCase => Ok(transform_case(text, CaseStyle::Kebab)),
+        TransformKind::UrlEncode => Ok(url_encode(text)),
+        TransformKind::UrlDecode => Ok(url_decode(text)),
         TransformKind::JsonPretty => {
             let eol = detect_eol(text);
-            process_json_lossless(text, JsonFormatMode::Pretty(eol))
+            process_json_lossless(
+                text,
+                JsonFormatMode::Pretty(eol),
+                Some(MAX_JSON_PRETTY_OUTPUT_BYTES),
+            )
         }
-        TransformKind::JsonMinify => process_json_lossless(text, JsonFormatMode::Minify),
+        TransformKind::JsonMinify => process_json_lossless(text, JsonFormatMode::Minify, None),
     }
+}
+
+#[cfg(test)]
+pub fn apply_transform(text: &str, kind: TransformKind) -> Option<String> {
+    apply_transform_checked(text, kind).ok()
 }
 
 #[cfg(test)]
@@ -1012,5 +1081,65 @@ mod tests {
         let sorted = apply_transform(&big, TransformKind::SortLinesAsc).unwrap();
         assert!(sorted.starts_with("line_00000_"));
         assert!(sorted.contains("\r\n"));
+    }
+
+    #[test]
+    fn json_pretty_rejects_deep_indentation_memory_bomb_while_minify_and_validation_stay_fast() {
+        // ~489 KiB valid JSON with 400 nesting levels and ~240k numbers would expand to ~191 MiB
+        let depth = 400usize;
+        let count = 240_000usize;
+        let mut bomb = String::with_capacity(depth * 2 + count * 2);
+        for _ in 0..depth {
+            bomb.push('[');
+        }
+        for i in 0..count {
+            if i > 0 {
+                bomb.push(',');
+            }
+            bomb.push('1');
+        }
+        for _ in 0..depth {
+            bomb.push(']');
+        }
+        assert!(bomb.len() < 512 * 1024);
+        assert!(is_valid_json(&bomb));
+
+        assert_eq!(
+            apply_transform_checked(&bomb, TransformKind::JsonPretty),
+            Err(TransformError::OutputTooLarge)
+        );
+        // Minify does not expand, so it still succeeds cleanly
+        let minified = apply_transform_checked(&bomb, TransformKind::JsonMinify).unwrap();
+        assert_eq!(minified.len(), bomb.len());
+    }
+
+    #[test]
+    fn url_decode_preserves_nul_percent_00_verbatim_without_truncation() {
+        assert_eq!(
+            apply_transform("hello%00world", TransformKind::UrlDecode).as_deref(),
+            Some("hello%00world")
+        );
+        assert_eq!(
+            apply_transform("%00", TransformKind::UrlDecode).as_deref(),
+            Some("%00")
+        );
+        // Valid UTF-8 before and after %00 decodes cleanly while %00 stays literal
+        assert_eq!(
+            apply_transform("%D0%9F%00%D1%80", TransformKind::UrlDecode).as_deref(),
+            Some("П%00р")
+        );
+        // Incomplete UTF-8 split by %00 stays literal without losing bytes
+        assert_eq!(
+            apply_transform("%C3%00%A9", TransformKind::UrlDecode).as_deref(),
+            Some("%C3%00%A9")
+        );
+        // Double-encoded %2500 decodes to literal "%00"
+        assert_eq!(
+            apply_transform("%2500", TransformKind::UrlDecode).as_deref(),
+            Some("%00")
+        );
+        let decoded = apply_transform("a%00b+c%21", TransformKind::UrlDecode).unwrap();
+        assert!(!decoded.contains('\0'));
+        assert_eq!(decoded, "a%00b c!");
     }
 }

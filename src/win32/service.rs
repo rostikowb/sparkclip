@@ -1,6 +1,7 @@
 use crate::config::PauseState;
 use crate::i18n::{self, Language};
 use crate::win32::system::to_wide;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -82,6 +83,7 @@ pub enum PauseChangeSource {
     Tray,
     TimerAutoResume,
     ClockSync,
+    TimerArmFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,6 +421,11 @@ pub enum ServiceEvent {
         result: Result<(), HotkeyError>,
         restore_error: Option<HotkeyError>,
     },
+    MainHotkeyCommitted {
+        req_id: u64,
+        hotkey: String,
+        committed: bool,
+    },
     MainHotkeyAborted {
         req_id: u64,
         previous: String,
@@ -638,20 +645,22 @@ impl MainHotkeyManager {
         Ok(())
     }
 
-    /// Aborts a staged transaction (e.g. after `config.toml` write failure) and verifies that
-    /// `previous_spec` is active. If `previous_spec` is not currently active, attempts to
-    /// restore it and returns `Err(restore_err)` honestly if restoration also fails.
+    /// Aborts a staged transaction matching `req_id` (e.g. after `config.toml` write failure)
+    /// and verifies that `previous_spec` is active.
+    /// Strictly ignores mismatched/stale `req_id` aborts (returning `None`) so a late `AbortMain`
+    /// after a timeout can NEVER tear down a newer staged registration or revert a committed hotkey.
     pub fn abort_and_restore(
         &mut self,
         backend: &mut impl HotkeyBackend,
         req_id: u64,
         previous_spec: &str,
         emoji_needs_hook: bool,
-    ) -> Result<(), HotkeyError> {
-        if self.staged.as_ref().map(|s| s.req_id) == Some(req_id) {
-            self.clear_staged(backend, emoji_needs_hook);
+    ) -> Option<Result<(), HotkeyError>> {
+        if self.staged.as_ref().map(|s| s.req_id) != Some(req_id) {
+            return None;
         }
-        self.ensure_previous_active(backend, req_id, previous_spec, emoji_needs_hook)
+        self.clear_staged(backend, emoji_needs_hook);
+        Some(self.ensure_previous_active(backend, req_id, previous_spec, emoji_needs_hook))
     }
 
     /// Initial registration at Win32 service startup.
@@ -719,6 +728,7 @@ enum HotkeyCommand {
     },
     CommitMain {
         req_id: u64,
+        hotkey: String,
     },
     AbortMain {
         req_id: u64,
@@ -1054,8 +1064,11 @@ impl ServiceHandle {
         });
     }
 
-    pub fn commit_main_hotkey(&self, req_id: u64) {
-        self.post_hotkey_cmd(HotkeyCommand::CommitMain { req_id });
+    pub fn commit_main_hotkey(&self, req_id: u64, hotkey: &str) {
+        self.post_hotkey_cmd(HotkeyCommand::CommitMain {
+            req_id,
+            hotkey: hotkey.to_string(),
+        });
     }
 
     pub fn abort_main_hotkey(&self, req_id: u64, previous_key: &str) {
@@ -1209,7 +1222,7 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
         .map(|g| g.clone())
         .unwrap_or_else(|_| (String::new(), String::new(), false));
 
-    let mut emoji_needs_hook = match apply_emoji_hotkeys(
+    let emoji_needs_hook = match apply_emoji_hotkeys(
         &mut backend,
         &init_emoji,
         init_replace_win_emoji,
@@ -1233,96 +1246,18 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
         });
     }
 
+    WIN32_HOTKEY_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(Win32HotkeyState {
+            backend,
+            main_mgr,
+            emoji_needs_hook,
+        });
+    });
+    // Drain any commands posted between window creation and hotkey initialization.
+    process_pending_hotkey_commands();
+
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-        if msg.message == WM_APP_HOTKEY_CMD {
-            let pending: Vec<HotkeyCommand> = HOTKEY_COMMANDS
-                .lock()
-                .map(|mut q| q.drain(..).collect())
-                .unwrap_or_default();
-            for cmd in pending {
-                match cmd {
-                    HotkeyCommand::StageMain {
-                        req_id,
-                        spec,
-                        previous_spec,
-                    } => {
-                        let result =
-                            main_mgr.stage(&mut backend, req_id, &spec, emoji_needs_hook);
-                        let restore_error = if result.is_err() {
-                            main_mgr
-                                .ensure_previous_active(
-                                    &mut backend,
-                                    req_id,
-                                    &previous_spec,
-                                    emoji_needs_hook,
-                                )
-                                .err()
-                        } else {
-                            None
-                        };
-                        emit(ServiceEvent::MainHotkeyStaged {
-                            req_id,
-                            hotkey: spec,
-                            previous: previous_spec,
-                            result,
-                            restore_error,
-                        });
-                    }
-                    HotkeyCommand::CommitMain { req_id } => {
-                        main_mgr.commit(&mut backend, req_id, emoji_needs_hook);
-                    }
-                    HotkeyCommand::AbortMain {
-                        req_id,
-                        previous_spec,
-                    } => {
-                        let restore_result = main_mgr.abort_and_restore(
-                            &mut backend,
-                            req_id,
-                            &previous_spec,
-                            emoji_needs_hook,
-                        );
-                        emit(ServiceEvent::MainHotkeyAborted {
-                            req_id,
-                            previous: previous_spec,
-                            restore_result,
-                        });
-                    }
-                    HotkeyCommand::ReloadEmoji {
-                        req_id,
-                        emoji_spec,
-                        replace_win_emoji,
-                    } => {
-                        match apply_emoji_hotkeys(
-                            &mut backend,
-                            &emoji_spec,
-                            replace_win_emoji,
-                            main_mgr.main_needs_hook(),
-                        ) {
-                            Ok(needs) => {
-                                emoji_needs_hook = needs;
-                                if req_id != 0 {
-                                    emit(ServiceEvent::EmojiHotkeysApplied {
-                                        req_id,
-                                        replace_win_emoji,
-                                        result: Ok(()),
-                                    });
-                                }
-                            }
-                            Err(error) => {
-                                emoji_needs_hook = false;
-                                emit(ServiceEvent::EmojiHotkeysApplied {
-                                    req_id,
-                                    replace_win_emoji,
-                                    result: Err(error),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            continue;
-        }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -1331,9 +1266,13 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
     if armed != 0 {
         let _ = KillTimer(Some(hwnd), armed);
     }
-    if let Some(h) = backend.ll_hook.take() {
-        let _ = UnhookWindowsHookEx(h);
-    }
+    WIN32_HOTKEY_STATE.with(|slot| {
+        if let Some(mut st) = slot.borrow_mut().take()
+            && let Some(h) = st.backend.ll_hook.take()
+        {
+            let _ = UnhookWindowsHookEx(h);
+        }
+    });
     ACTIVE_MAIN_SLOT.store(0, Ordering::SeqCst);
     HOOK_MAIN_KEY.store(0, Ordering::SeqCst);
     HOOK_EMOJI_KEY.store(0, Ordering::SeqCst);
@@ -1343,6 +1282,123 @@ unsafe fn run_win32_loop(ready_tx: mpsc::Sender<isize>) {
     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_EMOJI);
     let _ = RemoveClipboardFormatListener(hwnd);
     remove_tray_icon(hwnd);
+}
+
+struct Win32HotkeyState {
+    backend: Win32HotkeyBackend,
+    main_mgr: MainHotkeyManager,
+    emoji_needs_hook: bool,
+}
+
+thread_local! {
+    static WIN32_HOTKEY_STATE: RefCell<Option<Win32HotkeyState>> = const { RefCell::new(None) };
+}
+
+/// Processes queued `HotkeyCommand`s inside `wnd_proc` (including while Win32's modal
+/// `TrackPopupMenu` loop is open) so tray context menu sessions never drop or stall hotkey switches.
+fn process_pending_hotkey_commands() {
+    WIN32_HOTKEY_STATE.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        let pending: Vec<HotkeyCommand> = HOTKEY_COMMANDS
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        for cmd in pending {
+            match cmd {
+                HotkeyCommand::StageMain {
+                    req_id,
+                    spec,
+                    previous_spec,
+                } => {
+                    let result =
+                        st.main_mgr
+                            .stage(&mut st.backend, req_id, &spec, st.emoji_needs_hook);
+                    let restore_error = if result.is_err() {
+                        st.main_mgr
+                            .ensure_previous_active(
+                                &mut st.backend,
+                                req_id,
+                                &previous_spec,
+                                st.emoji_needs_hook,
+                            )
+                            .err()
+                    } else {
+                        None
+                    };
+                    emit(ServiceEvent::MainHotkeyStaged {
+                        req_id,
+                        hotkey: spec,
+                        previous: previous_spec,
+                        result,
+                        restore_error,
+                    });
+                }
+                HotkeyCommand::CommitMain { req_id, hotkey } => {
+                    let committed =
+                        st.main_mgr
+                            .commit(&mut st.backend, req_id, st.emoji_needs_hook);
+                    emit(ServiceEvent::MainHotkeyCommitted {
+                        req_id,
+                        hotkey,
+                        committed,
+                    });
+                }
+                HotkeyCommand::AbortMain {
+                    req_id,
+                    previous_spec,
+                } => {
+                    if let Some(restore_result) = st.main_mgr.abort_and_restore(
+                        &mut st.backend,
+                        req_id,
+                        &previous_spec,
+                        st.emoji_needs_hook,
+                    ) {
+                        emit(ServiceEvent::MainHotkeyAborted {
+                            req_id,
+                            previous: previous_spec,
+                            restore_result,
+                        });
+                    }
+                }
+                HotkeyCommand::ReloadEmoji {
+                    req_id,
+                    emoji_spec,
+                    replace_win_emoji,
+                } => {
+                    match apply_emoji_hotkeys(
+                        &mut st.backend,
+                        &emoji_spec,
+                        replace_win_emoji,
+                        st.main_mgr.main_needs_hook(),
+                    ) {
+                        Ok(needs) => {
+                            st.emoji_needs_hook = needs;
+                            if req_id != 0 {
+                                emit(ServiceEvent::EmojiHotkeysApplied {
+                                    req_id,
+                                    replace_win_emoji,
+                                    result: Ok(()),
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            st.emoji_needs_hook = false;
+                            emit(ServiceEvent::EmojiHotkeysApplied {
+                                req_id,
+                                replace_win_emoji,
+                                result: Err(error),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 struct Win32HotkeyBackend {
@@ -1583,6 +1639,40 @@ unsafe fn make_tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
+pub fn try_arm_pause_timer(
+    armed_slot: &AtomicUsize,
+    timer_id: usize,
+    delay_ms: u32,
+    set_timer: impl FnOnce(usize, u32) -> usize,
+) -> bool {
+    if set_timer(timer_id, delay_ms) != 0 {
+        armed_slot.store(timer_id, Ordering::SeqCst);
+        true
+    } else {
+        armed_slot.store(0, Ordering::SeqCst);
+        false
+    }
+}
+
+unsafe fn arm_win32_pause_timer(
+    hwnd: HWND,
+    timer_id: usize,
+    delay_ms: u32,
+    state: PauseState,
+    seq: u64,
+) {
+    let armed = try_arm_pause_timer(&WIN32_ARMED_TIMER_ID, timer_id, delay_ms, |id, ms| {
+        SetTimer(Some(hwnd), id, ms, None)
+    });
+    if !armed {
+        emit(ServiceEvent::PauseStateChanged {
+            state,
+            seq,
+            source: PauseChangeSource::TimerArmFailed,
+        });
+    }
+}
+
 unsafe fn sync_win32_pause_timer(hwnd: HWND) {
     let snap = current_pause_snapshot();
     let desired_id = snap.active_timer_id;
@@ -1596,9 +1686,7 @@ unsafe fn sync_win32_pause_timer(hwnd: HWND) {
             && let PauseState::Until(until) = snap.state
         {
             let delay_ms = PauseStateMachine::compute_delay_ms(until, now_unix_secs()).unwrap_or(1000);
-            if SetTimer(Some(hwnd), desired_id, delay_ms, None) != 0 {
-                WIN32_ARMED_TIMER_ID.store(desired_id, Ordering::SeqCst);
-            }
+            arm_win32_pause_timer(hwnd, desired_id, delay_ms, snap.state, snap.seq);
         }
     }
     modify_tray_icon(hwnd);
@@ -1606,12 +1694,12 @@ unsafe fn sync_win32_pause_timer(hwnd: HWND) {
 
 unsafe fn apply_tray_pause_choice(hwnd: HWND, target: PauseState) {
     let effect = set_pause_state(target);
-    sync_win32_pause_timer(hwnd);
     emit(ServiceEvent::PauseStateChanged {
         state: effect.state,
         seq: effect.seq,
         source: PauseChangeSource::Tray,
     });
+    sync_win32_pause_timer(hwnd);
 }
 
 unsafe fn handle_win32_pause_timer_fired(hwnd: HWND, event_id: usize) {
@@ -1644,9 +1732,8 @@ unsafe fn handle_win32_pause_timer_fired(hwnd: HWND, event_id: usize) {
             if let Some(old) = kill_timer_id {
                 let _ = KillTimer(Some(hwnd), old);
             }
-            if SetTimer(Some(hwnd), new_timer_id, delay_ms, None) != 0 {
-                WIN32_ARMED_TIMER_ID.store(new_timer_id, Ordering::SeqCst);
-            }
+            let snap = current_pause_snapshot();
+            arm_win32_pause_timer(hwnd, new_timer_id, delay_ms, snap.state, snap.seq);
         }
         TimerFireOutcome::AutoResumed { effect } => {
             modify_tray_icon(hwnd);
@@ -1693,9 +1780,6 @@ unsafe fn reconcile_win32_pause_after_clock_event(hwnd: HWND) {
             {
                 let _ = KillTimer(Some(hwnd), old);
             }
-            if SetTimer(Some(hwnd), new_timer_id, delay_ms, None) != 0 {
-                WIN32_ARMED_TIMER_ID.store(new_timer_id, Ordering::SeqCst);
-            }
             modify_tray_icon(hwnd);
             let snap = current_pause_snapshot();
             emit(ServiceEvent::PauseStateChanged {
@@ -1703,6 +1787,7 @@ unsafe fn reconcile_win32_pause_after_clock_event(hwnd: HWND) {
                 seq: snap.seq,
                 source: PauseChangeSource::ClockSync,
             });
+            arm_win32_pause_timer(hwnd, new_timer_id, delay_ms, snap.state, snap.seq);
         }
         TimerFireOutcome::AutoResumed { effect } => {
             let prev = WIN32_ARMED_TIMER_ID.swap(0, Ordering::SeqCst);
@@ -1869,6 +1954,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_HOTKEY_EMOJI => {
             emit(ServiceEvent::OpenEmoji);
+            LRESULT(0)
+        }
+        WM_APP_HOTKEY_CMD => {
+            process_pending_hotkey_commands();
             LRESULT(0)
         }
         WM_APP_UPDATE_TRAY => {
@@ -2401,7 +2490,7 @@ mod tests {
         assert!(backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_B));
 
         let restore_res = mgr.abort_and_restore(&mut backend, 10, "Alt+V", false);
-        assert!(restore_res.is_ok());
+        assert_eq!(restore_res, Some(Ok(())));
         assert!(!backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_B));
         assert!(backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_A));
         assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
@@ -2417,10 +2506,83 @@ mod tests {
         mgr2.stage(&mut backend2, 11, "Ctrl+Shift+V", false).unwrap();
         let restore_err = mgr2
             .abort_and_restore(&mut backend2, 11, "Alt+V", false)
+            .expect("matching req_id abort must return Some")
             .unwrap_err();
         assert_eq!(restore_err.kind, HotkeyErrorKind::AlreadyRegistered);
         assert!(backend2.registered_slots.is_empty());
         assert_eq!(backend2.active_main_slot, 0);
+    }
+
+    #[test]
+    fn late_abort_after_timeout_never_cancels_newer_staged_hotkey() {
+        // Exact regression sequence:
+        // failed startup -> Stage 1 -> Abort 1 -> Stage 2 -> late Abort 1 -> Commit 2
+        let mut backend = MockHotkeyBackend::default();
+        let mut mgr = MainHotkeyManager::default();
+
+        let alt_v = ParsedHotkey::parse("Alt+V").unwrap();
+        backend.fail_register_key = Some((alt_v, HotkeyError::from_register_hotkey_code(1409)));
+
+        // 1. Failed startup (Alt+V already in use -> active = None)
+        assert!(mgr.register_initial(&mut backend, "Alt+V", false).is_err());
+        assert_eq!(mgr.active_spec(), None);
+        assert_eq!(backend.active_main_slot, 0);
+
+        // 2. Stage 1 (Ctrl+Shift+V)
+        mgr.stage(&mut backend, 1, "Ctrl+Shift+V", false).unwrap();
+
+        // 3. Abort 1 (matching req_id = 1; restore of Alt+V also fails)
+        let abort1 = mgr
+            .abort_and_restore(&mut backend, 1, "Alt+V", false)
+            .expect("matching Abort 1 must run");
+        assert_eq!(abort1.unwrap_err().kind, HotkeyErrorKind::AlreadyRegistered);
+        assert_eq!(mgr.active_spec(), None);
+        assert!(backend.registered_slots.is_empty());
+
+        // 4. Stage 2 (Ctrl+`)
+        mgr.stage(&mut backend, 2, "Ctrl+`", false).unwrap();
+        assert!(backend.registered_slots.contains_key(&HOTKEY_ID_MAIN_A));
+
+        // 5. Late Abort 1 arrives while Stage 2 is staged -> MUST BE IGNORED!
+        assert_eq!(
+            mgr.abort_and_restore(&mut backend, 1, "Alt+V", false),
+            None,
+            "Late Abort 1 with mismatched req_id must be completely ignored"
+        );
+        // Stage 2 registration MUST remain intact
+        assert_eq!(
+            backend.registered_slots.get(&HOTKEY_ID_MAIN_A),
+            ParsedHotkey::parse("Ctrl+`").as_ref()
+        );
+
+        // 6. Commit 2 succeeds and activates Ctrl+`
+        assert!(
+            mgr.commit(&mut backend, 2, false),
+            "Commit 2 must succeed after late Abort 1 was ignored"
+        );
+        assert_eq!(mgr.active_spec(), Some("Ctrl+`"));
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
+
+        // Bonus: another late Abort 2 after Commit 2 is also ignored and never reverts Ctrl+`
+        assert_eq!(mgr.abort_and_restore(&mut backend, 2, "Alt+V", false), None);
+        assert_eq!(mgr.active_spec(), Some("Ctrl+`"));
+        assert_eq!(backend.active_main_slot, HOTKEY_ID_MAIN_A);
+    }
+
+    #[test]
+    fn try_arm_pause_timer_reports_set_timer_failure_and_tracks_armed_id() {
+        let slot = AtomicUsize::new(0);
+        // Win32 SetTimer returns 0 on failure -> must report false and keep slot 0
+        assert!(!try_arm_pause_timer(&slot, 0x5001, 60_000, |_id, _ms| 0));
+        assert_eq!(slot.load(Ordering::SeqCst), 0);
+
+        // Win32 SetTimer returns non-zero on success -> stores timer ID
+        assert!(try_arm_pause_timer(&slot, 0x5002, 60_000, |id, _ms| id));
+        assert_eq!(slot.load(Ordering::SeqCst), 0x5002);
+
+        // Subsequent SetTimer failure resets armed slot to 0
+        assert!(!try_arm_pause_timer(&slot, 0x5003, 60_000, |_id, _ms| 0));
+        assert_eq!(slot.load(Ordering::SeqCst), 0);
     }
 
     #[test]

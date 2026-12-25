@@ -65,14 +65,52 @@ impl ParsedQuery {
         if !self.type_filters.is_empty() && !self.type_filters.contains(&rec.kind) {
             return false;
         }
-        if !self.app_filters.is_empty() {
-            let norm_app = normalize(&rec.source_app);
-            if !self.app_filters.iter().all(|f| norm_app.contains(f)) {
-                return false;
-            }
+        if !self.app_filters.is_empty()
+            && !self
+                .app_filters
+                .iter()
+                .all(|f| app_filter_matches_source(f, &rec.source_app))
+        {
+            return false;
         }
         true
     }
+}
+
+/// Equivalence groups between SparkClip's stored friendly app names (`friendly_app_name`)
+/// and common full product names users type in `app:...` queries (e.g. `app:"Visual Studio Code"`
+/// matching clips stored with `source_app = "VS Code"`).
+const APP_ALIAS_GROUPS: &[&[&str]] = &[
+    &["vs code", "visual studio code", "vscode"],
+    &["chrome", "google chrome"],
+    &["edge", "microsoft edge", "msedge"],
+    &["firefox", "mozilla firefox"],
+    &["terminal", "windows terminal"],
+    &["powershell", "windows powershell", "pwsh"],
+    &["command prompt", "cmd"],
+    &["explorer", "file explorer", "windows explorer"],
+    &["word", "microsoft word", "winword"],
+    &["excel", "microsoft excel"],
+    &["intellij idea", "intellij"],
+];
+
+fn app_filter_matches_source(filter_norm: &str, source_app: &str) -> bool {
+    let norm_source = normalize(source_app);
+    if norm_source.contains(filter_norm) {
+        return true;
+    }
+    if filter_norm.ends_with(".exe") {
+        let friendly = normalize(&crate::win32::privacy::friendly_app_name(filter_norm));
+        if norm_source == friendly {
+            return true;
+        }
+    }
+    for group in APP_ALIAS_GROUPS {
+        if group.contains(&norm_source.as_str()) {
+            return group.iter().any(|alias| alias.contains(filter_norm));
+        }
+    }
+    false
 }
 
 fn parse_type_value(val: &str) -> Option<ClipKind> {
@@ -193,7 +231,10 @@ pub fn parse_search_query(raw: &str) -> ParsedQuery {
             continue;
         }
 
-        if let Some((op, raw_val)) = token.split_once(':') {
+        if let Some((op, raw_val)) = token.split_once(':')
+            && !raw_val.starts_with("//")
+            && !raw_val.starts_with(':')
+        {
             let val = unquote_value(raw_val);
             if op.eq_ignore_ascii_case("app") {
                 let norm = normalize(val.trim());
@@ -302,6 +343,14 @@ mod tests {
         let q3 = parse_search_query(r#""status": "ok" "a":"b""#);
         assert!(!q3.has_filters());
         assert_eq!(q3.free_text, r#""status": ok "a":"b""#);
+
+        // URL schemes (://) and Rust/C++ module paths (::) starting with operator names stay plain text
+        let q4 = parse_search_query("app://settings app::controller type://mime type::kind is::pinned");
+        assert!(!q4.has_filters());
+        assert_eq!(
+            q4.free_text,
+            "app://settings app::controller type://mime type::kind is::pinned"
+        );
     }
 
     #[test]
@@ -329,6 +378,26 @@ mod tests {
         let q_chrome_url = parse_search_query("app:chrome type:url");
         assert!(q_chrome_url.matches_summary(&chrome_url));
         assert!(!q_chrome_url.matches_summary(&vscode_json));
+
+        // Real stored friendly names (from friendly_app_name) match full names, aliases, and .exe filters
+        let stored_vscode = sample_summary(4, ClipKind::Code, "VS Code", false, false);
+        let stored_chrome = sample_summary(5, ClipKind::Url, "Chrome", false, false);
+        let stored_terminal = sample_summary(6, ClipKind::Text, "Terminal", false, false);
+        let stored_wordpad = sample_summary(7, ClipKind::Text, "WordPad", false, false);
+
+        assert!(parse_search_query(r#"app:"Visual Studio Code""#).matches_summary(&stored_vscode));
+        assert!(parse_search_query(r#"app:"Visual Studio""#).matches_summary(&stored_vscode));
+        assert!(parse_search_query("app:vscode").matches_summary(&stored_vscode));
+        assert!(parse_search_query("app:code.exe").matches_summary(&stored_vscode));
+        assert!(!parse_search_query(r#"app:"Visual Studio Code""#).matches_summary(&stored_chrome));
+
+        assert!(parse_search_query(r#"app:"Google Chrome""#).matches_summary(&stored_chrome));
+        assert!(parse_search_query("app:chrome.exe").matches_summary(&stored_chrome));
+        assert!(parse_search_query(r#"app:"Windows Terminal""#).matches_summary(&stored_terminal));
+
+        // No false positive on unrelated app names or generic ".exe" substring
+        assert!(!parse_search_query(r#"app:"Microsoft Word""#).matches_summary(&stored_wordpad));
+        assert!(!parse_search_query("app:exe").matches_summary(&stored_chrome));
     }
 
     #[test]

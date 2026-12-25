@@ -20,7 +20,10 @@ use crate::storage::classifier::{parse_css_color, ClipKind};
 use crate::storage::db::{clamp_custom_title_draft, ClipRecord, ClipSummary, Database};
 use crate::storage::image_lifecycle::ImageLifecycle;
 use crate::storage::images::load_png_as_dib;
-use crate::transform::{apply_transform, is_valid_json, TransformKind};
+use crate::transform::{
+    apply_transform_checked, is_valid_json, TransformError, TransformKind,
+    MAX_JSON_PRETTY_OUTPUT_BYTES,
+};
 use crate::updater::{ReleaseInfo, CURRENT_VERSION};
 use crate::win32::clipboard::{
     current_clipboard_seq, mark_capture_boundary, write_dib, write_dib_if_ready, write_files,
@@ -31,9 +34,10 @@ use crate::win32::ocr::OcrLanguageInfo;
 use crate::win32::paste::{capture_foreground_window, paste_into_window};
 use crate::win32::privacy::friendly_app_name;
 use crate::win32::service::{
-    bump_history_gen, bump_privacy_gen, current_pause_snapshot, current_pause_state,
-    format_local_hhmm, is_recording_paused, now_unix_secs, reconcile_pause_after_safe_mode_exit,
-    set_pause_state, HotkeyError, HotkeyErrorKind, PauseChangeSource, ServiceHandle,
+    bump_history_gen, bump_privacy_gen, current_capture_epoch, current_pause_snapshot,
+    current_pause_state, format_local_hhmm, is_recording_paused, now_unix_secs,
+    reconcile_pause_after_safe_mode_exit, set_pause_state, HotkeyError, HotkeyErrorKind,
+    PauseChangeSource, ServiceHandle,
 };
 use crate::win32::system::{
     is_running_elevated, is_window_elevated, read_reduce_motion, read_system_accent,
@@ -352,12 +356,92 @@ pub fn safe_mode_confirm_notice(lang: Language, state: PauseState) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
+pub fn pause_persist_failed_message(lang: Language, state: PauseState) -> &'static str {
+    if state.is_paused() {
+        lang.text().pause_persist_failed
+    } else {
+        lang.text().resume_persist_failed
+    }
+}
+
+pub fn next_emoji_toggle_target(persisted: bool, pending: Option<(u64, bool)>) -> bool {
+    let current = pending.map_or(persisted, |(_, target)| target);
+    !current
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeTimeoutAction {
+    Hide,
+    RestoreUndoToast,
+}
+
+pub fn resolve_notice_timeout(has_pending_undo: bool) -> NoticeTimeoutAction {
+    if has_pending_undo {
+        NoticeTimeoutAction::RestoreUndoToast
+    } else {
+        NoticeTimeoutAction::Hide
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyTxPhase {
+    Staging,
+    Committing,
+    Aborting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingHotkeyTx {
     pub req_id: u64,
     pub target: String,
     pub previous: String,
-    pub awaiting_abort: bool,
+    pub phase: HotkeyTxPhase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainCommitResolution {
+    Ignored,
+    ConfirmedActive,
+    FailedCommit { hotkey: String, was_pending: bool },
+}
+
+/// Pure transition for `HotkeyUiEvent::MainCommitted` so commit confirmation, commit
+/// failure, and late commit arrivals after timeout are deterministically verified.
+pub fn apply_main_commit_event(
+    pending_tx: &mut Option<PendingHotkeyTx>,
+    main_hotkey_active: &mut bool,
+    configured_hotkey: &str,
+    req_id: u64,
+    hotkey: &str,
+    committed: bool,
+) -> MainCommitResolution {
+    if pending_tx
+        .as_ref()
+        .is_some_and(|tx| tx.req_id == req_id && tx.phase == HotkeyTxPhase::Committing)
+    {
+        *pending_tx = None;
+        *main_hotkey_active = committed;
+        if committed {
+            MainCommitResolution::ConfirmedActive
+        } else {
+            MainCommitResolution::FailedCommit {
+                hotkey: hotkey.to_string(),
+                was_pending: true,
+            }
+        }
+    } else if pending_tx.is_none() && configured_hotkey == hotkey {
+        *main_hotkey_active = committed;
+        if committed {
+            MainCommitResolution::ConfirmedActive
+        } else {
+            MainCommitResolution::FailedCommit {
+                hotkey: hotkey.to_string(),
+                was_pending: false,
+            }
+        }
+    } else {
+        MainCommitResolution::Ignored
+    }
 }
 
 pub struct Controller {
@@ -408,6 +492,7 @@ pub struct Controller {
     pub pending_emoji_tx: Option<(u64, bool)>,
 
     pub notice_timer: Timer,
+    pub undo_timer: Timer,
     pub focus_timer: Timer,
     pub trim_timer: Timer,
     pub hotkey_timeout_timer: Timer,
@@ -476,6 +561,7 @@ impl Controller {
             emoji_tx_seq: 0,
             pending_emoji_tx: None,
             notice_timer: Timer::default(),
+            undo_timer: Timer::default(),
             focus_timer: Timer::default(),
             trim_timer: Timer::default(),
             hotkey_timeout_timer: Timer::default(),
@@ -511,12 +597,17 @@ impl Controller {
     /// On failure, preserves BOTH `self.pending_undo` and `ImageLifecycle` protection so
     /// the deleted record and its PNG are not lost and the user can retry Undo (R4-06).
     pub fn restore_pending_undo(&mut self) -> Option<Result<i64, String>> {
-        restore_pending_undo_inner(&mut self.pending_undo, &self.db, &self.lifecycle)
+        let res = restore_pending_undo_inner(&mut self.pending_undo, &self.db, &self.lifecycle);
+        if matches!(res, Some(Ok(_))) {
+            self.undo_timer.stop();
+        }
+        res
     }
 
     /// Atomically clears `pending_undo` protection and deletes its PNG files if
     /// unreferenced by SQLite and other active workers inside ONE DB lock (R3-05).
     pub fn expire_pending_undo(&mut self) {
+        self.undo_timer.stop();
         if let Some(old) = self.pending_undo.take() {
             if let Ok(d) = self.db.lock() {
                 self.lifecycle.set_pending_undo(None);
@@ -689,11 +780,17 @@ impl Controller {
                     {
                         let tx = c.pending_hotkey_tx.take().unwrap();
                         app.set_hotkey_busy(false);
-                        if !tx.awaiting_abort {
-                            c.service.abort_main_hotkey(req_id, &tx.previous);
+                        match tx.phase {
+                            HotkeyTxPhase::Staging => {
+                                c.service.abort_main_hotkey(req_id, &tx.previous);
+                            }
+                            HotkeyTxPhase::Committing => {
+                                c.main_hotkey_active = false;
+                            }
+                            HotkeyTxPhase::Aborting => {}
                         }
                         c.sync_settings_props_light(&app);
-                        let msg = if tx.awaiting_abort {
+                        let msg = if tx.phase == HotkeyTxPhase::Aborting {
                             c.config.lang.text().settings_save_failed.to_string()
                         } else {
                             format_hotkey_error(
@@ -732,18 +829,19 @@ impl Controller {
             req_id,
             target: target.to_string(),
             previous: previous.clone(),
-            awaiting_abort: false,
+            phase: HotkeyTxPhase::Staging,
         });
         app.set_hotkey_busy(true);
         self.arm_hotkey_tx_timeout(req_id, app.as_weak(), ctrl_rc);
         self.service.stage_main_hotkey(req_id, target, &previous);
     }
 
-    pub fn start_emoji_hotkey_toggle(&mut self) {
-        let next = !self.config.replace_win_emoji;
+    pub fn start_emoji_hotkey_toggle(&mut self, app: &AppWindow) {
+        let next = next_emoji_toggle_target(self.config.replace_win_emoji, self.pending_emoji_tx);
         let req_id = self.emoji_tx_seq.wrapping_add(1).max(1);
         self.emoji_tx_seq = req_id;
         self.pending_emoji_tx = Some((req_id, next));
+        app.set_pref_replace_win_emoji(next);
         self.service
             .reload_emoji_hotkeys(req_id, &self.config.emoji_hotkey, next);
     }
@@ -763,7 +861,9 @@ impl Controller {
                 restore_error,
             } => {
                 let matches = self.pending_hotkey_tx.as_ref().is_some_and(|tx| {
-                    tx.req_id == req_id && tx.target == hotkey && !tx.awaiting_abort
+                    tx.req_id == req_id
+                        && tx.target == hotkey
+                        && tx.phase == HotkeyTxPhase::Staging
                 });
                 if !matches {
                     if result.is_ok() {
@@ -791,23 +891,69 @@ impl Controller {
                     }
                     Ok(()) => {
                         let mut candidate = self.config.clone();
-                        candidate.hotkey = hotkey;
+                        candidate.hotkey = hotkey.clone();
                         if Config::is_safe_mode() {
                             candidate.needs_privacy_confirmation = true;
                         }
                         if candidate.save_explicit().is_ok() {
                             self.config = candidate;
-                            self.pending_hotkey_tx = None;
-                            self.main_hotkey_active = true;
-                            app.set_hotkey_busy(false);
-                            self.service.commit_main_hotkey(req_id);
+                            if let Some(ref mut tx) = self.pending_hotkey_tx {
+                                tx.phase = HotkeyTxPhase::Committing;
+                            }
+                            self.arm_hotkey_tx_timeout(req_id, app.as_weak(), ctrl_rc);
+                            self.service.commit_main_hotkey(req_id, &hotkey);
                             self.sync_settings_props_light(app);
                         } else {
                             if let Some(ref mut tx) = self.pending_hotkey_tx {
-                                tx.awaiting_abort = true;
+                                tx.phase = HotkeyTxPhase::Aborting;
                             }
                             self.arm_hotkey_tx_timeout(req_id, app.as_weak(), ctrl_rc);
                             self.service.abort_main_hotkey(req_id, &previous);
+                        }
+                    }
+                }
+            }
+            HotkeyUiEvent::MainCommitted {
+                req_id,
+                hotkey,
+                committed,
+            } => {
+                let resolution = apply_main_commit_event(
+                    &mut self.pending_hotkey_tx,
+                    &mut self.main_hotkey_active,
+                    &self.config.hotkey,
+                    req_id,
+                    &hotkey,
+                    committed,
+                );
+                match resolution {
+                    MainCommitResolution::Ignored => {}
+                    MainCommitResolution::ConfirmedActive => {
+                        self.hotkey_timeout_timer.stop();
+                        app.set_hotkey_busy(false);
+                        self.sync_settings_props_light(app);
+                    }
+                    MainCommitResolution::FailedCommit {
+                        hotkey,
+                        was_pending,
+                    } => {
+                        if was_pending {
+                            self.hotkey_timeout_timer.stop();
+                            app.set_hotkey_busy(false);
+                        }
+                        self.sync_settings_props_light(app);
+                        let msg = format_hotkey_error(
+                            self.config.lang,
+                            &hotkey,
+                            &HotkeyError {
+                                kind: HotkeyErrorKind::Win32Error,
+                                win32_code: None,
+                            },
+                        );
+                        if self.popup_visible {
+                            self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
+                        } else {
+                            self.service.show_tray_notice("SparkClip", &msg, true);
                         }
                     }
                 }
@@ -936,7 +1082,10 @@ impl Controller {
         app.set_pref_startup(self.config.startup);
         app.set_pref_elevated_mode(self.config.elevated_mode);
         app.set_pref_disable_win_clip(self.config.disable_win_clipboard);
-        app.set_pref_replace_win_emoji(self.config.replace_win_emoji);
+        app.set_pref_replace_win_emoji(
+            self.pending_emoji_tx
+                .map_or(self.config.replace_win_emoji, |(_, next)| next),
+        );
         app.set_pref_theme(self.config.theme.as_str().into());
         app.set_pref_material(self.config.material.as_str().into());
         app.set_pref_accent(self.config.accent.as_str().into());
@@ -1113,7 +1262,7 @@ impl Controller {
         );
 
         if !saved {
-            let msg = self.config.lang.text().pause_persist_failed;
+            let msg = pause_persist_failed_message(self.config.lang, effect.state);
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
             return;
         }
@@ -1163,12 +1312,20 @@ impl Controller {
                     |cfg| cfg.save_explicit(),
                 );
                 if !saved {
-                    let msg = self.config.lang.text().pause_persist_failed;
+                    let msg = pause_persist_failed_message(self.config.lang, ev.state);
                     if self.popup_visible {
                         self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
                     } else {
                         self.service.show_tray_notice("SparkClip", msg, true);
                     }
+                }
+            }
+            PauseChangeSource::TimerArmFailed => {
+                let msg = self.config.lang.text().pause_timer_failed;
+                if self.popup_visible {
+                    self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+                } else {
+                    self.service.show_tray_notice("SparkClip", msg, true);
                 }
             }
         }
@@ -1630,33 +1787,69 @@ impl Controller {
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
         self.notice_timer.stop();
+        let show_undo = has_undo || self.pending_undo.is_some();
         app.set_notice_text(text.into());
         app.set_notice_error(is_error);
-        app.set_notice_has_undo(has_undo);
+        app.set_notice_has_undo(show_undo);
         app.set_notice_visible(true);
 
-        let duration = if has_undo {
-            Duration::from_millis(5000)
-        } else if is_error {
+        let ctrl_weak = Rc::downgrade(ctrl_rc);
+        if has_undo {
+            self.undo_timer.stop();
+            self.undo_timer
+                .start(TimerMode::SingleShot, Duration::from_millis(5000), move || {
+                    let mut should_hide = true;
+                    if let Some(rc) = ctrl_weak.upgrade() {
+                        let mut c = rc.borrow_mut();
+                        c.expire_pending_undo();
+                        should_hide = !c.notice_timer.running();
+                    }
+                    if let Some(app) = weak.upgrade() {
+                        app.set_notice_has_undo(false);
+                        if should_hide {
+                            app.set_notice_visible(false);
+                        }
+                    }
+                });
+            return;
+        }
+
+        let duration = if is_error {
             Duration::from_millis(2600)
         } else {
             Duration::from_millis(1600)
         };
-        let ctrl_weak = Rc::downgrade(ctrl_rc);
         self.notice_timer
             .start(TimerMode::SingleShot, duration, move || {
+                let (action, deleted_msg) = if let Some(rc) = ctrl_weak.upgrade() {
+                    let c = rc.borrow();
+                    (
+                        resolve_notice_timeout(c.pending_undo.is_some()),
+                        c.config.lang.text().item_deleted,
+                    )
+                } else {
+                    (NoticeTimeoutAction::Hide, "")
+                };
                 if let Some(app) = weak.upgrade() {
-                    app.set_notice_visible(false);
-                    app.set_notice_has_undo(false);
-                }
-                if let Some(rc) = ctrl_weak.upgrade() {
-                    rc.borrow_mut().expire_pending_undo();
+                    match action {
+                        NoticeTimeoutAction::RestoreUndoToast => {
+                            app.set_notice_text(deleted_msg.into());
+                            app.set_notice_error(false);
+                            app.set_notice_has_undo(true);
+                            app.set_notice_visible(true);
+                        }
+                        NoticeTimeoutAction::Hide => {
+                            app.set_notice_visible(false);
+                            app.set_notice_has_undo(false);
+                        }
+                    }
                 }
             });
     }
 
     pub fn clear_notice(&mut self, app: &AppWindow) {
         self.notice_timer.stop();
+        self.undo_timer.stop();
         app.set_notice_visible(false);
         app.set_notice_has_undo(false);
         self.expire_pending_undo();
@@ -1797,6 +1990,7 @@ impl Controller {
         rec: &ClipRecord,
         from_preview: bool,
     ) -> bool {
+        self.cancel_pending_transform(app);
         let written = self.write_clip_to_clipboard(rec, false).is_written();
         if written && let Some(new_ts) = self.promote_clip_in_db(rec.id, rec.pinned) {
             self.reload_from_db();
@@ -2000,8 +2194,13 @@ impl Controller {
         }
     }
 
+    /// Editor/Preview JSON transform capability limit, separated from the 512 KiB
+    /// `clips.is_json` DB indexing limit so pretty-printed JSON that expands past 512 KiB
+    /// remains valid JSON in the Editor and can still be minified back.
+    pub const EDITOR_JSON_MAX_BYTES: usize = MAX_JSON_PRETTY_OUTPUT_BYTES;
+
     pub fn is_text_valid_json(text: &str) -> bool {
-        text.len() <= 512 * 1024 && is_valid_json(text)
+        text.len() <= Self::EDITOR_JSON_MAX_BYTES && is_valid_json(text)
     }
 
     pub fn cancel_pending_transform(&mut self, app: &AppWindow) {
@@ -2049,7 +2248,7 @@ impl Controller {
         let req_seq = self.transform_seq;
         if !kind.is_heavy_for(src_text.len()) {
             app.set_transform_busy(false);
-            let output = apply_transform(&src_text, kind);
+            let output = apply_transform_checked(&src_text, kind);
             self.apply_transform_result(
                 TransformUiResult {
                     req_seq,
@@ -2066,7 +2265,7 @@ impl Controller {
         let mailbox = Arc::clone(transform_mailbox);
         let weak_done = app.as_weak();
         std::thread::spawn(move || {
-            let output = apply_transform(&src_text, kind);
+            let output = apply_transform_checked(&src_text, kind);
             if let Ok(mut q) = mailbox.lock() {
                 q.push_back(TransformUiResult {
                     req_seq,
@@ -2082,18 +2281,29 @@ impl Controller {
         });
     }
 
+    fn transform_error_message(&self, err: TransformError) -> &'static str {
+        match err {
+            TransformError::OutputTooLarge => self.config.lang.text().transform_json_too_large,
+            TransformError::InvalidInput => self.config.lang.text().transform_failed,
+        }
+    }
+
     /// Pure stale-result check for async text transforms so stale background results
     /// are discarded whenever a newer transform starts, the popup hides, the page changes,
-    /// or a different clip is previewed.
+    /// a different clip is previewed, a newer copy/paste ran (`paste_seq`), or the Rename
+    /// dialog is currently open.
+    #[allow(clippy::too_many_arguments)]
     pub fn is_transform_result_current(
         res_seq: u64,
         current_seq: u64,
         popup_visible: bool,
         page: &str,
         preview_clip_id: Option<i64>,
+        current_paste_seq: u64,
+        rename_open: bool,
         target: &TransformTarget,
     ) -> bool {
-        if res_seq != current_seq || !popup_visible {
+        if res_seq != current_seq || !popup_visible || rename_open {
             return false;
         }
         match target {
@@ -2101,7 +2311,9 @@ impl Controller {
                 page == "preview" && preview_clip_id == Some(*clip_id)
             }
             TransformTarget::EditorChain => page == "editor",
-            TransformTarget::ContextPaste => page == "list",
+            TransformTarget::ContextPaste { paste_seq } => {
+                page == "list" && *paste_seq == current_paste_seq
+            }
         }
     }
 
@@ -2113,14 +2325,21 @@ impl Controller {
     ) {
         let page = app.get_page().to_string();
         let preview_id = self.preview_item.as_ref().map(|r| r.id);
+        let current_paste_seq = self.paste_seq.load(Ordering::SeqCst);
+        let rename_open = app.get_active_overlay().as_str() == "rename";
         if !Self::is_transform_result_current(
             res.req_seq,
             self.transform_seq,
             self.popup_visible,
             &page,
             preview_id,
+            current_paste_seq,
+            rename_open,
             &res.target,
         ) {
+            if res.req_seq == self.transform_seq {
+                app.set_transform_busy(false);
+            }
             return;
         }
         app.set_transform_busy(false);
@@ -2130,38 +2349,41 @@ impl Controller {
                 clip_id: _,
             } => {
                 match res.output {
-                    Some(transformed) => {
+                    Ok(transformed) => {
                         self.open_editor_with_working_copy(app, original_text, transformed);
                         let msg = self.config.lang.text().transform_applied;
                         self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
                     }
-                    None => {
-                        let msg = self.config.lang.text().transform_failed;
+                    Err(err) => {
+                        let msg = self.transform_error_message(err);
                         self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
                     }
                 }
             }
             TransformTarget::EditorChain => {
                 match res.output {
-                    Some(transformed) => {
+                    Ok(transformed) => {
                         let can_reset = transformed != self.editor_original_text;
                         let json_ok = Self::is_text_valid_json(&transformed);
                         app.set_editor_text(transformed.into());
                         app.set_editor_can_reset(can_reset);
                         app.set_editor_is_json(json_ok);
                     }
-                    None => {
-                        let msg = self.config.lang.text().transform_failed;
+                    Err(err) => {
+                        let msg = self.transform_error_message(err);
                         self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
                     }
                 }
             }
-            TransformTarget::ContextPaste => {
-                if let Some(transformed) = res.output {
-                    self.paste_text_and_hide(app, &transformed, ctrl_rc);
-                } else {
-                    let msg = self.config.lang.text().transform_failed;
-                    self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+            TransformTarget::ContextPaste { .. } => {
+                match res.output {
+                    Ok(transformed) => {
+                        self.paste_text_and_hide(app, &transformed, ctrl_rc);
+                    }
+                    Err(err) => {
+                        let msg = self.transform_error_message(err);
+                        self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+                    }
                 }
             }
         }
@@ -2229,7 +2451,7 @@ impl Controller {
     }
 
     /// Pure guard verifying whether an incoming background OCR result is still valid
-    /// for the current popup, page, image clip, selected language, and edit state.
+    /// for the current popup, page, image clip, selected language, edit state, and Rename dialog.
     #[allow(clippy::too_many_arguments)]
     pub fn should_accept_ocr_result(
         req_seq: u64,
@@ -2243,8 +2465,9 @@ impl Controller {
         requested_lang: &str,
         current_editor_lang: &str,
         editor_user_edited: bool,
+        rename_open: bool,
     ) -> bool {
-        if req_seq != current_seq || !popup_visible {
+        if req_seq != current_seq || !popup_visible || rename_open {
             return false;
         }
         if is_rerun {
@@ -2255,6 +2478,26 @@ impl Controller {
         } else {
             page == "preview" && preview_clip_id == Some(res_clip_id)
         }
+    }
+
+    /// Pure privacy & pause-boundary guard for direct DB insertion of initial OCR text:
+    /// refuses insertion if recording was paused before copy, is paused now, crossed a
+    /// `CAPTURE_EPOCH` boundary (e.g. timed pause auto-resumed before acquiring `db.lock()`),
+    /// is blocked by Safe Mode, or originated from an excluded app.
+    pub fn should_insert_initial_ocr_result(
+        was_paused_before_copy: bool,
+        capture_epoch_before_copy: u64,
+        paused_now: bool,
+        capture_epoch_now: u64,
+        capture_allowed: bool,
+        src_app: &str,
+        excluded_apps: &[String],
+    ) -> bool {
+        !was_paused_before_copy
+            && !paused_now
+            && capture_epoch_now == capture_epoch_before_copy
+            && capture_allowed
+            && !Self::is_source_app_excluded(src_app, excluded_apps)
     }
 
     /// Returns true if the Editor working copy has user edits or chained transforms
@@ -2279,6 +2522,7 @@ impl Controller {
     ) {
         let page = app.get_page().to_string();
         let preview_clip_id = self.preview_item.as_ref().map(|r| r.id);
+        let rename_open = app.get_active_overlay().as_str() == "rename";
         if !Self::should_accept_ocr_result(
             res.req_seq,
             self.ocr_seq,
@@ -2291,7 +2535,11 @@ impl Controller {
             &res.requested_lang,
             &self.editor_ocr_lang_tag,
             self.editor_user_edited,
+            rename_open,
         ) {
+            if res.req_seq == self.ocr_seq {
+                app.set_ocr_busy(false);
+            }
             return;
         }
 
@@ -2320,16 +2568,25 @@ impl Controller {
 
         match res.output.result {
             Ok(text) => {
+                // Capture pause state & CAPTURE_EPOCH BEFORE copying so an auto-resume
+                // arriving before db.lock() can never insert text copied during pause.
+                let was_paused_before_copy = is_recording_paused();
+                let capture_epoch_before_copy = current_capture_epoch();
                 let _ = self.next_paste_seq();
                 let copied = write_text(&text).is_written();
                 // Acquire Database lock BEFORE RuntimePolicy lock (R3-02) and enforce
-                // pause, Safe Mode, and excluded_apps privacy rules before inserting.
+                // pause, CAPTURE_EPOCH, Safe Mode, and excluded_apps privacy rules before inserting.
                 let inserted = if let Ok(d) = self.db.lock() {
                     let priv_snap = self.policy.privacy_snapshot();
-                    if !is_recording_paused()
-                        && priv_snap.capture_allowed
-                        && !Self::is_source_app_excluded(&res.src_app, &priv_snap.excluded_apps)
-                    {
+                    if Self::should_insert_initial_ocr_result(
+                        was_paused_before_copy,
+                        capture_epoch_before_copy,
+                        is_recording_paused(),
+                        current_capture_epoch(),
+                        priv_snap.capture_allowed,
+                        &res.src_app,
+                        &priv_snap.excluded_apps,
+                    ) {
                         d.insert_text(&text, &res.src_app).is_ok()
                     } else {
                         false
@@ -2404,6 +2661,10 @@ impl Controller {
         if !rec.pinned {
             return;
         }
+        // Cancel any in-flight OCR or background transform so its completion cannot
+        // switch pages, close the active Rename dialog, or wipe the user's draft.
+        self.cancel_pending_ocr(app);
+        self.cancel_pending_transform(app);
         app.set_rename_clip_id(rec.id.to_string().into());
         app.set_rename_draft(
             rec.custom_title
@@ -2460,6 +2721,9 @@ impl Controller {
                         pd.title = title;
                         app.set_preview_data(pd);
                     }
+                    // Preserve selection by clip ID when returning from Preview to List
+                    // even if the new custom title changes search result ordering.
+                    self.pending_focus_clip_id = Some(id);
                 } else {
                     self.render_current_section(app);
                     self.focus_clip_by_id(app, id);
@@ -2802,6 +3066,8 @@ mod tests {
             true,
             "preview",
             Some(42),
+            10,
+            false,
             &preview_target
         ));
         assert!(!Controller::is_transform_result_current(
@@ -2810,6 +3076,8 @@ mod tests {
             true,
             "preview",
             Some(42),
+            10,
+            false,
             &preview_target
         ));
         assert!(!Controller::is_transform_result_current(
@@ -2818,6 +3086,8 @@ mod tests {
             false,
             "preview",
             Some(42),
+            10,
+            false,
             &preview_target
         ));
         assert!(!Controller::is_transform_result_current(
@@ -2826,6 +3096,8 @@ mod tests {
             true,
             "list",
             Some(42),
+            10,
+            false,
             &preview_target
         ));
         assert!(!Controller::is_transform_result_current(
@@ -2834,6 +3106,19 @@ mod tests {
             true,
             "preview",
             Some(99),
+            10,
+            false,
+            &preview_target
+        ));
+        // Background transform must not interrupt an active Rename dialog (UI-1)
+        assert!(!Controller::is_transform_result_current(
+            5,
+            5,
+            true,
+            "preview",
+            Some(42),
+            10,
+            true,
             &preview_target
         ));
 
@@ -2844,6 +3129,8 @@ mod tests {
             true,
             "editor",
             Some(42),
+            10,
+            false,
             &editor_target
         ));
         assert!(!Controller::is_transform_result_current(
@@ -2852,16 +3139,42 @@ mod tests {
             true,
             "preview",
             Some(42),
+            10,
+            false,
             &editor_target
         ));
 
-        let ctx_target = TransformTarget::ContextPaste;
+        let ctx_target = TransformTarget::ContextPaste { paste_seq: 10 };
         assert!(Controller::is_transform_result_current(
             9,
             9,
             true,
             "list",
             None,
+            10,
+            false,
+            &ctx_target
+        ));
+        // Newer Ctrl+C / paste increments paste_seq -> stale ContextPaste MUST be discarded (P1-3)
+        assert!(!Controller::is_transform_result_current(
+            9,
+            9,
+            true,
+            "list",
+            None,
+            11,
+            false,
+            &ctx_target
+        ));
+        // Active Rename dialog blocks ContextPaste completion (UI-1)
+        assert!(!Controller::is_transform_result_current(
+            9,
+            9,
+            true,
+            "list",
+            None,
+            10,
+            true,
             &ctx_target
         ));
         assert!(!Controller::is_transform_result_current(
@@ -2870,6 +3183,8 @@ mod tests {
             true,
             "settings",
             None,
+            10,
+            false,
             &ctx_target
         ));
     }
@@ -2950,40 +3265,44 @@ mod tests {
     fn ocr_result_guard_discards_stale_image_language_page_popup_and_user_edits() {
         // Initial OCR from Preview
         assert!(Controller::should_accept_ocr_result(
-            3, 3, true, "preview", false, 10, Some(10), None, "", "", false
+            3, 3, true, "preview", false, 10, Some(10), None, "", "", false, false
+        ));
+        // Background OCR completion must NOT close an active Rename dialog (UI-1)
+        assert!(!Controller::should_accept_ocr_result(
+            3, 3, true, "preview", false, 10, Some(10), None, "", "", false, true
         ));
         assert!(!Controller::should_accept_ocr_result(
-            2, 3, true, "preview", false, 10, Some(10), None, "", "", false
+            2, 3, true, "preview", false, 10, Some(10), None, "", "", false, false
         ));
         assert!(!Controller::should_accept_ocr_result(
-            3, 3, false, "preview", false, 10, Some(10), None, "", "", false
+            3, 3, false, "preview", false, 10, Some(10), None, "", "", false, false
         ));
         assert!(!Controller::should_accept_ocr_result(
-            3, 3, true, "list", false, 10, Some(10), None, "", "", false
+            3, 3, true, "list", false, 10, Some(10), None, "", "", false, false
         ));
         assert!(!Controller::should_accept_ocr_result(
-            3, 3, true, "preview", false, 10, Some(11), None, "", "", false
+            3, 3, true, "preview", false, 10, Some(11), None, "", "", false, false
         ));
 
         // Manual re-run in Editor
         assert!(Controller::should_accept_ocr_result(
-            5, 5, true, "editor", true, 10, Some(10), Some(10), "ja-JP", "ja-jp", false
+            5, 5, true, "editor", true, 10, Some(10), Some(10), "ja-JP", "ja-jp", false, false
         ));
         // Language changed before result arrived -> discard
         assert!(!Controller::should_accept_ocr_result(
-            5, 5, true, "editor", true, 10, Some(10), Some(10), "ja-JP", "uk-UA", false
+            5, 5, true, "editor", true, 10, Some(10), Some(10), "ja-JP", "uk-UA", false, false
         ));
         // User edited text while re-run was in flight -> discard
         assert!(!Controller::should_accept_ocr_result(
-            5, 5, true, "editor", true, 10, Some(10), Some(10), "ja-JP", "ja-JP", true
+            5, 5, true, "editor", true, 10, Some(10), Some(10), "ja-JP", "ja-JP", true, false
         ));
         // Different image clip -> discard
         assert!(!Controller::should_accept_ocr_result(
-            5, 5, true, "editor", true, 10, Some(10), Some(99), "ja-JP", "ja-JP", false
+            5, 5, true, "editor", true, 10, Some(10), Some(99), "ja-JP", "ja-JP", false, false
         ));
         // Navigated back to Preview -> discard
         assert!(!Controller::should_accept_ocr_result(
-            5, 5, true, "preview", true, 10, Some(10), Some(10), "ja-JP", "ja-JP", false
+            5, 5, true, "preview", true, 10, Some(10), Some(10), "ja-JP", "ja-JP", false, false
         ));
 
         // Overwrite protection check for both manual typing and chained transforms
@@ -3108,6 +3427,204 @@ mod tests {
         assert!(
             res_cross_hidden.is_empty(),
             "Unpinned long clip must never match hidden custom_title in deep search"
+        );
+    }
+
+    #[test]
+    fn pause_vs_resume_persist_failure_messages_match_runtime_state_in_all_locales() {
+        for lang in Language::all() {
+            let pause_msg = pause_persist_failed_message(lang, PauseState::Indefinite);
+            let timed_msg = pause_persist_failed_message(lang, PauseState::Until(1_800_000_000));
+            let resume_msg = pause_persist_failed_message(lang, PauseState::Recording);
+            assert_eq!(pause_msg, lang.text().pause_persist_failed);
+            assert_eq!(timed_msg, lang.text().pause_persist_failed);
+            assert_eq!(resume_msg, lang.text().resume_persist_failed);
+            assert_ne!(
+                pause_msg,
+                resume_msg,
+                "Locale {} must distinguish Pause vs Resume disk-save failure notices",
+                lang.as_str()
+            );
+            assert!(!lang.text().pause_timer_failed.trim().is_empty());
+            assert!(!lang.text().transform_json_too_large.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn main_commit_event_tracks_win32_confirmation_failures_and_late_arrivals() {
+        // 1. Happy path: Committing -> ConfirmedActive
+        let mut pending = Some(PendingHotkeyTx {
+            req_id: 4,
+            target: "Alt+V".into(),
+            previous: "Win+V".into(),
+            phase: HotkeyTxPhase::Committing,
+        });
+        let mut active = false;
+        let res = apply_main_commit_event(&mut pending, &mut active, "Alt+V", 4, "Alt+V", true);
+        assert_eq!(res, MainCommitResolution::ConfirmedActive);
+        assert!(pending.is_none());
+        assert!(active);
+
+        // 2. Win32 commit returns false -> must mark main_hotkey_active = false and report failure
+        let mut pending2 = Some(PendingHotkeyTx {
+            req_id: 5,
+            target: "Ctrl+`".into(),
+            previous: "Alt+V".into(),
+            phase: HotkeyTxPhase::Committing,
+        });
+        let mut active2 = true;
+        let res2 = apply_main_commit_event(&mut pending2, &mut active2, "Ctrl+`", 5, "Ctrl+`", false);
+        assert_eq!(
+            res2,
+            MainCommitResolution::FailedCommit {
+                hotkey: "Ctrl+`".into(),
+                was_pending: true,
+            }
+        );
+        assert!(pending2.is_none());
+        assert!(!active2);
+
+        // 3. Mismatched req_id while another tx is pending -> ignored
+        let mut pending3 = Some(PendingHotkeyTx {
+            req_id: 9,
+            target: "Alt+V".into(),
+            previous: "Win+V".into(),
+            phase: HotkeyTxPhase::Staging,
+        });
+        let mut active3 = true;
+        assert_eq!(
+            apply_main_commit_event(&mut pending3, &mut active3, "Win+V", 5, "Ctrl+`", false),
+            MainCommitResolution::Ignored
+        );
+        assert!(pending3.is_some());
+        assert!(active3);
+
+        // 4. Late commit arriving after timeout for the saved hotkey updates active honestly
+        let mut pending4 = None;
+        let mut active4 = false;
+        assert_eq!(
+            apply_main_commit_event(&mut pending4, &mut active4, "Ctrl+`", 5, "Ctrl+`", true),
+            MainCommitResolution::ConfirmedActive
+        );
+        assert!(active4);
+    }
+
+    #[test]
+    fn initial_ocr_insert_guard_rejects_pause_boundary_crossing_and_privacy_exclusions() {
+        let excl = vec!["KeePassXC.exe".to_string()];
+
+        // Normal recording without epoch change -> allowed
+        assert!(Controller::should_insert_initial_ocr_result(
+            false, 10, false, 10, true, "Snipping Tool", &excl
+        ));
+
+        // Copied while paused, timer auto-resumed before db.lock() -> MUST NOT insert (P1-4)
+        assert!(!Controller::should_insert_initial_ocr_result(
+            true, 10, false, 11, true, "Snipping Tool", &excl
+        ));
+
+        // Copied while paused, still paused -> MUST NOT insert
+        assert!(!Controller::should_insert_initial_ocr_result(
+            true, 10, true, 10, true, "Snipping Tool", &excl
+        ));
+
+        // Pause/resume happened between copy and db.lock() (CAPTURE_EPOCH advanced) -> MUST NOT insert
+        assert!(!Controller::should_insert_initial_ocr_result(
+            false, 10, false, 12, true, "Snipping Tool", &excl
+        ));
+
+        // Safe Mode blocks insertion
+        assert!(!Controller::should_insert_initial_ocr_result(
+            false, 10, false, 10, false, "Snipping Tool", &excl
+        ));
+
+        // Excluded app blocks insertion
+        assert!(!Controller::should_insert_initial_ocr_result(
+            false, 10, false, 10, true, "KeePassXC", &excl
+        ));
+    }
+
+    #[test]
+    fn editor_json_capability_preserves_pretty_to_minify_roundtrip_past_512kib() {
+        // Build ~320 KiB minified JSON (<= 512 KiB DB limit) that pretty-prints past 512 KiB
+        let mut minified = String::from("[");
+        for i in 0..22_000 {
+            if i > 0 {
+                minified.push(',');
+            }
+            minified.push_str(&format!("{{\"id\":{i}}}"));
+        }
+        minified.push(']');
+        assert!(minified.len() <= crate::storage::db::DB_JSON_INDEX_MAX_BYTES);
+        assert!(Controller::is_text_valid_json(&minified));
+
+        let pretty = apply_transform_checked(&minified, TransformKind::JsonPretty).unwrap();
+        assert!(
+            pretty.len() > 512 * 1024,
+            "Pretty output ({} bytes) should exceed 512 KiB DB indexing limit",
+            pretty.len()
+        );
+        // Editor MUST still recognize the >512 KiB formatted JSON so JSON Minify stays available (P2-5)
+        assert!(Controller::is_text_valid_json(&pretty));
+        let reminified = apply_transform_checked(&pretty, TransformKind::JsonMinify).unwrap();
+        assert_eq!(reminified, minified);
+    }
+
+    #[test]
+    fn rapid_emoji_double_toggle_computes_next_from_in_flight_target() {
+        // Persisted true -> first click targets false
+        let first = next_emoji_toggle_target(true, None);
+        assert!(!first);
+        // Second click before Win32 reply (pending = Some((1, false))) -> targets true!
+        let second = next_emoji_toggle_target(true, Some((1, first)));
+        assert!(second);
+        // Third click before Win32 reply (pending = Some((2, true))) -> targets false!
+        let third = next_emoji_toggle_target(true, Some((2, second)));
+        assert!(!third);
+        // After completion (pending = None) with persisted false -> targets true
+        assert!(next_emoji_toggle_target(false, None));
+    }
+
+    #[test]
+    fn renaming_changes_search_rank_and_id_lookup_preserves_selection_and_undo_survives_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("h.db"), &dir.path().join("img")).unwrap();
+
+        let id_top = db.insert_text("deploy checklist alpha", "VS Code").unwrap();
+        let id_target = db.insert_text("body mentioning deploy later", "VS Code").unwrap();
+        db.toggle_pin(id_target).unwrap();
+
+        let summaries_before = db.list_summaries().unwrap();
+        let list_before = filter_clip_summaries(&summaries_before, false, "all", "deploy", |q| {
+            db.search_deep_ids(q).unwrap()
+        });
+        let pos_before = list_before.iter().position(|r| r.id == id_target).unwrap();
+
+        // Rename clip from Preview so its title matches "deploy" as an exact prefix -> moves to index 0
+        db.set_custom_title(id_target, Some("deploy")).unwrap();
+        let summaries_after = db.list_summaries().unwrap();
+        let list_after = filter_clip_summaries(&summaries_after, false, "all", "deploy", |q| {
+            db.search_deep_ids(q).unwrap()
+        });
+        let pos_after = list_after.iter().position(|r| r.id == id_target).unwrap();
+        assert_ne!(pos_before, pos_after, "Rename should reorder search results");
+        assert_eq!(list_after[pos_after].id, id_target);
+        assert!(list_after.iter().any(|r| r.id == id_top));
+
+        // UI-5: Notice timeout must restore Undo toast while pending_undo is active, and hide only after expiry
+        assert_eq!(resolve_notice_timeout(true), NoticeTimeoutAction::RestoreUndoToast);
+        assert_eq!(resolve_notice_timeout(false), NoticeTimeoutAction::Hide);
+
+        // CHANGELOG What's New dialog check: clean_changelog preserves "Ctrl + Backtick" cleanly
+        let changelog = include_str!("../../CHANGELOG.md");
+        let cleaned = crate::updater::clean_changelog(changelog);
+        assert!(
+            cleaned.contains("Ctrl + Backtick"),
+            "Cleaned CHANGELOG must preserve readable Ctrl + Backtick shortcut"
+        );
+        assert!(
+            !cleaned.contains("Ctrl+ in Settings"),
+            "Cleaned CHANGELOG must not have stripped backtick leaving broken 'Ctrl+'"
         );
     }
 }

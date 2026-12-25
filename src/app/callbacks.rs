@@ -521,6 +521,7 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
             let ok = if c.is_picker() {
+                c.cancel_pending_transform(&app);
                 let _ = c.next_paste_seq();
                 c.shown_glyphs
                     .get(c.view().selected_index)
@@ -1039,6 +1040,7 @@ fn register_preview_editor_and_tools_callbacks(
                     )
                 {
                     app.set_active_overlay("confirm-ocr-overwrite".into());
+                    app.invoke_focus_search();
                     return;
                 }
                 let Some(clip_id) = c.editor_ocr_clip_id else {
@@ -1171,9 +1173,9 @@ fn register_preview_editor_and_tools_callbacks(
             let Some(kind) = TransformKind::from_str(kind_s.as_str()) else {
                 return;
             };
-            let src_opt = {
+            let (clip_id, src_text, paste_seq) = {
                 let c = ctrl.borrow();
-                if idx < 0 {
+                let found = if idx < 0 {
                     c.preview_item
                         .as_ref()
                         .map(|r| (r.id, r.text_content.clone()))
@@ -1182,13 +1184,18 @@ fn register_preview_editor_and_tools_callbacks(
                         .get(idx as usize)
                         .and_then(|s| c.load_full_record(s.id))
                         .map(|r| (r.id, r.text_content))
-                }
-            };
-            let Some((clip_id, src_text)) = src_opt else {
-                return;
+                };
+                let Some((clip_id, src_text)) = found else {
+                    return;
+                };
+                (
+                    clip_id,
+                    src_text,
+                    c.paste_seq.load(std::sync::atomic::Ordering::SeqCst),
+                )
             };
             let target = if paste_directly {
-                TransformTarget::ContextPaste
+                TransformTarget::ContextPaste { paste_seq }
             } else {
                 TransformTarget::PreviewToEditor {
                     original_text: src_text.clone(),
@@ -1278,15 +1285,23 @@ fn register_context_menu_callbacks(
         } else if let Some(kind_s) = act.strip_prefix("transform:")
             && let Some(kind) = TransformKind::from_str(kind_s)
         {
-            let src = ctrl.borrow().load_full_record(id).map(|r| r.text_content);
-            if let Some(text) = src {
+            let src = {
+                let c = ctrl.borrow();
+                c.load_full_record(id).map(|r| {
+                    (
+                        r.text_content,
+                        c.paste_seq.load(std::sync::atomic::Ordering::SeqCst),
+                    )
+                })
+            };
+            if let Some((text, paste_seq)) = src {
                 ctrl.borrow_mut().start_transform(
                     &app,
                     &ctrl,
                     &transform_mailbox,
                     text,
                     kind,
-                    TransformTarget::ContextPaste,
+                    TransformTarget::ContextPaste { paste_seq },
                 );
             }
         }
@@ -1526,8 +1541,11 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
     }
     {
         let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
         app.on_toggle_replace_win_emoji(move || {
-            ctrl.borrow_mut().start_emoji_hotkey_toggle();
+            if let Some(app) = weak.upgrade() {
+                ctrl.borrow_mut().start_emoji_hotkey_toggle(&app);
+            }
         });
     }
     {

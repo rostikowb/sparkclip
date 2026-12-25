@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CUSTOM_TITLE_MAX_CHARS: usize = 64;
+/// Maximum byte length indexed by `clips.is_json` for the `is:json` search filter.
+pub const DB_JSON_INDEX_MAX_BYTES: usize = 512 * 1024;
 
 /// Counts Unicode scalar values (`char`s) consistently across the Rename dialog
 /// counter, live draft clamping, and SQLite normalization.
@@ -250,6 +252,9 @@ impl Database {
             if prev_version < 4 && !Self::table_has_column(&tx, "custom_title")? {
                 tx.execute("ALTER TABLE clips ADD COLUMN custom_title TEXT", [])?;
             }
+            if prev_version < 4 {
+                Self::recompute_is_json(&tx)?;
+            }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -259,6 +264,67 @@ impl Database {
             db_path: db_path.to_path_buf(),
             images_dir: images_dir.to_path_buf(),
         })
+    }
+
+    fn compute_is_json(kind: ClipKind, text: &str) -> i64 {
+        if matches!(kind, ClipKind::Text | ClipKind::Code)
+            && text.len() <= DB_JSON_INDEX_MAX_BYTES
+            && is_valid_json(text)
+        {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Recomputes `is_json` for legacy rows during migration so pre-v0.2.0 JSON clips
+    /// (e.g. upgraded from schemas before `is_json` existed) are found by `is:json`.
+    fn recompute_is_json(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute(
+            "UPDATE clips SET is_json = 0 WHERE kind NOT IN ('text', 'code') AND is_json != 0",
+            [],
+        )?;
+
+        let updates: Vec<(i64, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, text_content, is_json
+                 FROM clips
+                 WHERE kind IN ('text', 'code')
+                   AND (
+                       is_json != 0
+                       OR (
+                           length(CAST(text_content AS BLOB)) <= ?1
+                           AND substr(ltrim(text_content, ' ' || char(9) || char(10) || char(13)), 1, 1) IN ('{', '[')
+                       )
+                   )",
+            )?;
+            let rows = stmt.query_map(params![DB_JSON_INDEX_MAX_BYTES as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, text, old_flag) = row?;
+                let new_flag = i64::from(
+                    text.len() <= DB_JSON_INDEX_MAX_BYTES && is_valid_json(&text),
+                );
+                if new_flag != old_flag {
+                    out.push((id, new_flag));
+                }
+            }
+            out
+        };
+
+        if !updates.is_empty() {
+            let mut upd = conn.prepare("UPDATE clips SET is_json = ?1 WHERE id = ?2")?;
+            for (id, flag) in updates {
+                upd.execute(params![flag, id])?;
+            }
+        }
+        Ok(())
     }
 
     fn table_has_column(conn: &Connection, col_name: &str) -> rusqlite::Result<bool> {
@@ -292,14 +358,7 @@ impl Database {
         let hash = Self::hash_bytes(cls.kind.as_str(), text.as_bytes());
         let now = Self::now_secs();
         let byte_size = text.len() as i64;
-        let json_flag = if matches!(cls.kind, ClipKind::Text | ClipKind::Code)
-            && text.len() <= 512 * 1024
-            && is_valid_json(text)
-        {
-            1i64
-        } else {
-            0i64
-        };
+        let json_flag = Self::compute_is_json(cls.kind, text);
 
         let search_norm = if text.chars().nth(512).is_some() {
             crate::search::fuzzy::normalize(text)
@@ -557,37 +616,79 @@ impl Database {
         // 3. Cross-field deep match for pinned named long clips (>512 chars):
         // allows queries combining terms from `custom_title` and tail text past char 512,
         // while strictly excluding unpinned rows so hidden titles can never match.
-        let mut pinned_named_stmt = self.conn.prepare(
-            "SELECT id, custom_title, search_norm, text_content
-             FROM clips
-             WHERE pinned != 0
-               AND custom_title IS NOT NULL
-               AND custom_title != ''
-               AND length(text_content) > 512",
-        )?;
-        let pinned_named_rows = pinned_named_stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-        for (id, title, search_norm, text_content) in pinned_named_rows.flatten() {
+        // Queries only lightweight metadata first so multi-MB `search_norm`/`text_content`
+        // columns are never copied into Rust memory on every keystroke.
+        let pinned_named: Vec<(i64, String, bool)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, custom_title, (search_norm != '')
+                 FROM clips
+                 WHERE pinned != 0
+                   AND custom_title IS NOT NULL
+                   AND custom_title != ''
+                   AND length(text_content) > 512",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                ))
+            })?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        for (id, title, has_search_norm) in pinned_named {
             if hits.contains(&id) {
                 continue;
             }
             let title_norm = crate::search::fuzzy::normalize(&title);
-            let body_norm = if search_norm.is_empty() {
-                crate::search::fuzzy::normalize(&text_content)
-            } else {
-                search_norm
-            };
-            if terms
+            let missing_terms: Vec<&str> = terms
                 .iter()
-                .all(|t| title_norm.contains(t) || body_norm.contains(t))
-            {
+                .copied()
+                .filter(|t| !title_norm.contains(t))
+                .collect();
+            if missing_terms.is_empty() {
                 hits.insert(id);
+                continue;
+            }
+            // If `custom_title` matched zero terms, Steps 1 & 2 already tested all `terms`
+            // against the full body (`search_norm` / `text_content`).
+            if missing_terms.len() == terms.len() {
+                continue;
+            }
+
+            if has_search_norm {
+                let mut check_sql = String::from("SELECT 1 FROM clips WHERE id = ?1");
+                for idx in 0..missing_terms.len() {
+                    check_sql.push_str(&format!(" AND instr(search_norm, ?{}) > 0", idx + 2));
+                }
+                let mut check_stmt = self.conn.prepare(&check_sql)?;
+                let mut bind_vals: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(missing_terms.len() + 1);
+                bind_vals.push(rusqlite::types::Value::Integer(id));
+                for t in &missing_terms {
+                    bind_vals.push(rusqlite::types::Value::Text((*t).to_string()));
+                }
+                let matched = check_stmt
+                    .query_row(rusqlite::params_from_iter(bind_vals), |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if matched {
+                    hits.insert(id);
+                }
+            } else if let Some(text_content) = self
+                .conn
+                .query_row(
+                    "SELECT text_content FROM clips WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                let body_norm = crate::search::fuzzy::normalize(&text_content);
+                if missing_terms.iter().all(|t| body_norm.contains(t)) {
+                    hits.insert(id);
+                }
             }
         }
 
@@ -667,14 +768,7 @@ impl Database {
         } else {
             Some(rec.files.join("\n"))
         };
-        let is_json = if matches!(rec.kind, ClipKind::Text | ClipKind::Code)
-            && rec.text_content.len() <= 512 * 1024
-            && is_valid_json(&rec.text_content)
-        {
-            1i64
-        } else {
-            0i64
-        };
+        let is_json = Self::compute_is_json(rec.kind, &rec.text_content);
         let search_norm = if rec.text_content.chars().nth(512).is_some() {
             crate::search::fuzzy::normalize(&rec.text_content)
         } else {
@@ -1874,5 +1968,156 @@ mod tests {
         // Clearing custom title with whitespace removes it
         assert_eq!(db.set_custom_title(id_text, Some("   ")).unwrap(), Some(None));
         assert_eq!(db.get_by_id(id_text).unwrap().unwrap().custom_title, None);
+    }
+
+    #[test]
+    fn migration_recomputes_stale_is_json_for_legacy_v1_and_v2_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_dir = dir.path().join("img");
+
+        // 1. Legacy v1 DB (before `is_json` column existed) with JSON object, JSON array,
+        //    oversized JSON (>512 KiB), and non-JSON text.
+        let v1_path = dir.path().join("legacy_json_v1.db");
+        {
+            let conn = Connection::open(&v1_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content_hash TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    text_content TEXT NOT NULL DEFAULT '',
+                    source_app TEXT NOT NULL DEFAULT '',
+                    language TEXT,
+                    image_path TEXT,
+                    thumb_path TEXT,
+                    image_width INTEGER NOT NULL DEFAULT 0,
+                    image_height INTEGER NOT NULL DEFAULT 0,
+                    byte_size INTEGER NOT NULL DEFAULT 0,
+                    file_dir TEXT,
+                    files_list TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            let obj = "  {\"service\": \"sparkclip\", \"v\": 2}\n";
+            let arr = "[1, 2, 3]";
+            let big = format!(r#"{{"blob":"{}"}}"#, "a".repeat(520 * 1024));
+            let plain = "{not valid json}";
+            conn.execute(
+                "INSERT INTO clips (content_hash, kind, text_content, source_app, byte_size, created_at, updated_at)
+                 VALUES ('j1', 'code', ?1, 'VS Code', ?2, 100, 100),
+                        ('j2', 'text', ?3, 'Notepad', ?4, 101, 101),
+                        ('j3', 'code', ?5, 'VS Code', ?6, 102, 102),
+                        ('j4', 'text', ?7, 'Notepad', ?8, 103, 103)",
+                params![
+                    obj,
+                    obj.len() as i64,
+                    arr,
+                    arr.len() as i64,
+                    big,
+                    big.len() as i64,
+                    plain,
+                    plain.len() as i64,
+                ],
+            )
+            .unwrap();
+        }
+
+        let db1 = Database::open(&v1_path, &img_dir).unwrap();
+        let summaries1 = db1.list_summaries().unwrap();
+        let json_texts: Vec<&str> = summaries1
+            .iter()
+            .filter(|s| s.is_json)
+            .map(|s| s.preview_text.trim())
+            .collect();
+        assert_eq!(json_texts.len(), 2);
+        assert!(json_texts.contains(&"{\"service\": \"sparkclip\", \"v\": 2}"));
+        assert!(json_texts.contains(&"[1, 2, 3]"));
+
+        // 2. Legacy v2 DB where a valid JSON row had stale `is_json = 0` AND a non-JSON row
+        //    had stale `is_json = 1`.
+        let v2_path = dir.path().join("legacy_json_v2.db");
+        {
+            let conn = Connection::open(&v2_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content_hash TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    text_content TEXT NOT NULL DEFAULT '',
+                    source_app TEXT NOT NULL DEFAULT '',
+                    language TEXT,
+                    image_path TEXT,
+                    thumb_path TEXT,
+                    image_width INTEGER NOT NULL DEFAULT 0,
+                    image_height INTEGER NOT NULL DEFAULT 0,
+                    byte_size INTEGER NOT NULL DEFAULT 0,
+                    file_dir TEXT,
+                    files_list TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    is_json INTEGER NOT NULL DEFAULT 0,
+                    search_norm TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clips (content_hash, kind, text_content, source_app, byte_size, is_json, created_at, updated_at)
+                 VALUES ('stale0', 'text', '{\"ok\":true}', 'Notepad', 11, 0, 100, 100),
+                        ('stale1', 'text', 'hello world', 'Notepad', 11, 1, 101, 101),
+                        ('stale_url', 'url', '{\"url\":1}', 'Chrome', 9, 1, 102, 102)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db2 = Database::open(&v2_path, &img_dir).unwrap();
+        let summaries2 = db2.list_summaries().unwrap();
+        let json_rows2: Vec<&str> = summaries2
+            .iter()
+            .filter(|s| s.is_json)
+            .map(|s| s.preview_text.as_str())
+            .collect();
+        assert_eq!(json_rows2, vec!["{\"ok\":true}"]);
+    }
+
+    #[test]
+    fn cross_field_deep_search_matches_both_backfilled_and_unbackfilled_pinned_named_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("h.db"), &dir.path().join("img")).unwrap();
+
+        let body_a = format!("{} tail_alpha_99", "filler ".repeat(120));
+        let body_b = format!("{} tail_beta_77", "filler ".repeat(120));
+        let id_a = db.insert_text(&body_a, "VS Code").unwrap();
+        let id_b = db.insert_text(&body_b, "VS Code").unwrap();
+        db.toggle_pin(id_a).unwrap();
+        db.toggle_pin(id_b).unwrap();
+        db.set_custom_title(id_a, Some("Runbook Alpha")).unwrap();
+        db.set_custom_title(id_b, Some("Runbook Beta")).unwrap();
+
+        // Clear search_norm on id_b to simulate unbackfilled legacy row
+        db.conn
+            .execute("UPDATE clips SET search_norm = '' WHERE id = ?1", params![id_b])
+            .unwrap();
+
+        // Backfilled cross-field match (title + tail)
+        let hits_a = db.search_deep_ids("runbook tail_alpha_99").unwrap();
+        assert_eq!(hits_a, HashSet::from([id_a]));
+
+        // Unbackfilled cross-field match (title + tail)
+        let hits_b = db.search_deep_ids("runbook tail_beta_77").unwrap();
+        assert_eq!(hits_b, HashSet::from([id_b]));
+
+        // Title-only match on long pinned clip
+        let hits_title = db.search_deep_ids("runbook alpha").unwrap();
+        assert_eq!(hits_title, HashSet::from([id_a]));
+
+        // Non-matching cross-field query returns empty
+        assert!(db.search_deep_ids("runbook nonexistent_zzz").unwrap().is_empty());
     }
 }
