@@ -127,6 +127,88 @@ pub struct QrUiResult {
     pub decoded: Option<DecodedQr>,
 }
 
+#[derive(Debug, Clone)]
+pub struct QrJob {
+    pub req_seq: u64,
+    pub clip_id: i64,
+    pub img_path: PathBuf,
+}
+
+#[derive(Debug, Default)]
+pub struct QrWorkerState {
+    pub pending: Option<QrJob>,
+    pub running: bool,
+}
+
+pub type QrWorkerHandle = Arc<Mutex<QrWorkerState>>;
+
+/// Coalesces rapid Quick Preview image switches into a single short-lived background
+/// worker thread (0 idle threads, 0 idle RAM, 0 idle CPU, at most 1 image decoded in
+/// memory at any time). Stale jobs whose `req_seq != current_seq` are skipped before
+/// touching disk or decoding PNG pixels.
+pub fn enqueue_qr_scan_with<F, N>(
+    worker: &QrWorkerHandle,
+    qr_seq: Arc<std::sync::atomic::AtomicU64>,
+    mailbox: QrMailbox,
+    job: QrJob,
+    decode: F,
+    notify: N,
+) where
+    F: Fn(&Path) -> Option<DecodedQr> + Send + 'static,
+    N: Fn() + Send + 'static,
+{
+    let should_spawn = {
+        let mut st = worker.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending = Some(job);
+        if st.running {
+            false
+        } else {
+            st.running = true;
+            true
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+
+    let worker_bg = Arc::clone(worker);
+    if std::thread::Builder::new()
+        .name("sparkclip-qr".into())
+        .spawn(move || loop {
+            let next_job = {
+                let mut st = worker_bg.lock().unwrap_or_else(|e| e.into_inner());
+                match st.pending.take() {
+                    Some(j) => j,
+                    None => {
+                        st.running = false;
+                        return;
+                    }
+                }
+            };
+            if qr_seq.load(std::sync::atomic::Ordering::SeqCst) != next_job.req_seq {
+                continue;
+            }
+            let decoded = decode(&next_job.img_path);
+            if qr_seq.load(std::sync::atomic::Ordering::SeqCst) != next_job.req_seq {
+                continue;
+            }
+            if let Ok(mut q) = mailbox.lock() {
+                q.push_back(QrUiResult {
+                    req_seq: next_job.req_seq,
+                    clip_id: next_job.clip_id,
+                    decoded,
+                });
+            }
+            notify();
+        })
+        .is_err()
+    {
+        let mut st = worker.lock().unwrap_or_else(|e| e.into_inner());
+        st.running = false;
+        st.pending = None;
+    }
+}
+
 pub type OcrMailbox = Arc<Mutex<VecDeque<OcrUiResult>>>;
 pub type QrMailbox = Arc<Mutex<VecDeque<QrUiResult>>>;
 pub type TransformMailbox = Arc<Mutex<VecDeque<TransformUiResult>>>;
@@ -763,5 +845,93 @@ mod tests {
         assert!(db.lock().unwrap().list_all().unwrap().is_empty());
         assert!(!full_path.exists(), "Cancelled capture must clean up unreferenced full PNG");
         assert!(!thumb_path.exists(), "Cancelled capture must clean up unreferenced thumb PNG");
+    }
+
+    #[test]
+    fn qr_worker_coalesces_rapid_previews_and_skips_stale_disk_decodes() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+        let worker: QrWorkerHandle = Arc::new(Mutex::new(QrWorkerState::default()));
+        let qr_seq = Arc::new(AtomicU64::new(1));
+        let mailbox: QrMailbox = Arc::new(Mutex::new(VecDeque::new()));
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let notify_calls = Arc::new(AtomicUsize::new(0));
+        let started_first = Arc::new(Barrier::new(2));
+        let release_first = Arc::new(Barrier::new(2));
+
+        let dc1 = Arc::clone(&decode_calls);
+        let sf1 = Arc::clone(&started_first);
+        let rf1 = Arc::clone(&release_first);
+        let nc1 = Arc::clone(&notify_calls);
+        enqueue_qr_scan_with(
+            &worker,
+            Arc::clone(&qr_seq),
+            Arc::clone(&mailbox),
+            QrJob {
+                req_seq: 1,
+                clip_id: 101,
+                img_path: PathBuf::from("img1.png"),
+            },
+            move |p| {
+                dc1.fetch_add(1, Ordering::SeqCst);
+                if p == Path::new("img1.png") {
+                    sf1.wait();
+                    rf1.wait();
+                }
+                DecodedQr::parse(&format!("decoded:{}", p.display()))
+            },
+            move || {
+                nc1.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        // Wait until job 1 is mid-decode
+        started_first.wait();
+
+        // Rapidly switch previews: job 2 -> job 3 -> job 4 while job 1 is still decoding
+        for (seq, cid, name) in [(2, 102, "img2.png"), (3, 103, "img3.png"), (4, 104, "img4.png")] {
+            qr_seq.store(seq, Ordering::SeqCst);
+            enqueue_qr_scan_with(
+                &worker,
+                Arc::clone(&qr_seq),
+                Arc::clone(&mailbox),
+                QrJob {
+                    req_seq: seq,
+                    clip_id: cid,
+                    img_path: PathBuf::from(name),
+                },
+                |_| unreachable!("worker is already running and coalesces via pending slot"),
+                || {},
+            );
+        }
+
+        // Release job 1; worker discards job 1 (stale), skips jobs 2 & 3 (coalesced), decodes ONLY job 4!
+        release_first.wait();
+
+        // Wait for worker thread to exit cleanly (running == false)
+        for _ in 0..200 {
+            if !worker.lock().unwrap().running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !worker.lock().unwrap().running,
+            "QR worker thread must exit immediately when idle"
+        );
+        assert_eq!(
+            decode_calls.load(Ordering::SeqCst),
+            2,
+            "Only job 1 (already started) and final job 4 should ever be decoded"
+        );
+        let results: Vec<_> = mailbox.lock().unwrap().drain(..).collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].req_seq, 4);
+        assert_eq!(results[0].clip_id, 104);
+        assert_eq!(
+            results[0].decoded.as_ref().map(|d| d.raw_text.as_str()),
+            Some("decoded:img4.png")
+        );
+        assert_eq!(notify_calls.load(Ordering::SeqCst), 1);
     }
 }

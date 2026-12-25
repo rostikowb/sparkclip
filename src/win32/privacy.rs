@@ -14,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThre
 struct PrivacyFormats {
     exclude_monitor: u32,
     can_include_history: u32,
+    can_upload_cloud: u32,
     viewer_ignore: u32,
     concealed: u32,
 }
@@ -26,6 +27,7 @@ fn privacy_formats() -> &'static PrivacyFormats {
                 "ExcludeClipboardContentFromMonitorProcessing"
             )),
             can_include_history: RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
+            can_upload_cloud: RegisterClipboardFormatW(w!("CanUploadClipboardContentToCloud")),
             viewer_ignore: RegisterClipboardFormatW(w!("Clipboard Viewer Ignore")),
             concealed: RegisterClipboardFormatW(w!("org.nspasteboard.ConcealedType")),
         }
@@ -93,6 +95,7 @@ pub unsafe fn mark_open_clipboard_sensitive() {
     };
     set_dword(fmts.exclude_monitor, 0);
     set_dword(fmts.can_include_history, 0);
+    set_dword(fmts.can_upload_cloud, 0);
 }
 
 unsafe fn hwnd_app_info(hwnd: HWND) -> Option<(String, String)> {

@@ -274,6 +274,9 @@ fn register_window_and_section_callbacks(
             }
             c.clear_notice(&app);
             c.clear_editor_ocr_state(&app);
+            c.clear_preview_qr(&app);
+            c.preview_item = None;
+            c.pending_focus_clip_id = None;
             c.cancel_pending_transform(&app);
             c.section = s.to_string();
             app.set_page("list".into());
@@ -838,7 +841,7 @@ fn register_preview_editor_and_tools_callbacks(
         app.on_paste_edited(move |text| {
             let Some(app) = weak.upgrade() else { return };
             ctrl.borrow_mut()
-                .paste_text_and_hide(&app, text.as_str(), &ctrl);
+                .paste_editor_text(&app, text.as_str(), &ctrl);
         });
     }
     {
@@ -846,16 +849,8 @@ fn register_preview_editor_and_tools_callbacks(
         let weak = app.as_weak();
         app.on_copy_edited(move |text| {
             let Some(app) = weak.upgrade() else { return };
-            let mut c = ctrl.borrow_mut();
-            c.cancel_pending_transform(&app);
-            let _ = c.next_paste_seq();
-            let ok = write_text(text.as_str()).is_written();
-            let msg = if ok {
-                c.config.lang.text().copied
-            } else {
-                c.config.lang.text().copy_failed
-            };
-            c.show_notice(&app, msg, !ok, false, app.as_weak(), &ctrl);
+            ctrl.borrow_mut()
+                .copy_editor_text(&app, text.as_str(), &ctrl);
         });
     }
 
@@ -922,12 +917,12 @@ fn register_preview_editor_and_tools_callbacks(
                     let pending_focus = if cur == "preview" {
                         c.ocr_seq = c.ocr_seq.wrapping_add(1);
                         app.set_ocr_busy(false);
-                        c.clear_preview_qr(&app);
                         c.cancel_pending_transform(&app);
                         c.pending_focus_clip_id.take()
                     } else {
                         None
                     };
+                    c.clear_preview_qr(&app);
                     c.preview_item = None;
                     let mut pd = app.get_preview_data();
                     pd.full_image = Image::default();
@@ -969,11 +964,12 @@ fn register_preview_editor_and_tools_callbacks(
             if app.get_ocr_busy() {
                 return;
             }
-            let (req_seq, clip_id, img_path, src_app, ui_lang) = {
+            let (req_seq, clip_id, img_path, src_app, ui_lang, cached_qr) = {
                 let mut c = ctrl.borrow_mut();
                 c.ocr_seq = c.ocr_seq.wrapping_add(1);
                 let seq = c.ocr_seq;
                 let ui_lang = c.config.lang.as_str().to_string();
+                let cached_qr = c.current_preview_qr().cloned();
                 let Some(ref rec) = c.preview_item else { return };
                 let Some(ref p) = rec.image_path else { return };
                 (
@@ -982,6 +978,7 @@ fn register_preview_editor_and_tools_callbacks(
                     std::path::PathBuf::from(p),
                     rec.source_app.clone(),
                     ui_lang,
+                    cached_qr,
                 )
             };
             let windows_lang = Controller::windows_ocr_locale_tag();
@@ -997,7 +994,7 @@ fn register_preview_editor_and_tools_callbacks(
                     None,
                 );
                 let qr_fallback = if output.result.as_ref().is_err_and(|e| e == "no_text") {
-                    crate::qr::decode_qr_from_image_path(&img_path)
+                    cached_qr.or_else(|| crate::qr::decode_qr_from_image_path(&img_path))
                 } else {
                     None
                 };

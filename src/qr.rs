@@ -1,11 +1,13 @@
 use image::imageops::FilterType;
-use image::{GrayImage, Luma};
+use image::{GrayImage, Luma, RgbaImage};
 use std::path::Path;
 
 /// Maximum dimension kept before running `rqrr` so pathological images stay bounded.
 const MAX_QR_DECODE_DIM: u32 = 4096;
 /// Maximum dimension used for the inverted-contrast (dark-mode QR) fallback pass.
 const MAX_QR_INVERTED_DIM: u32 = 2048;
+/// Maximum URL byte length accepted for shell-openable QR web links.
+const MAX_SAFE_URL_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiPayload {
@@ -121,7 +123,7 @@ impl DecodedQr {
         match &self.kind {
             QrKind::Url(url) => collapse_preview(url, 160),
             QrKind::Wifi(w) => {
-                if w.ssid.is_empty() {
+                if w.ssid.trim().is_empty() {
                     "Wi-Fi".to_string()
                 } else {
                     collapse_preview(&w.ssid, 120)
@@ -133,19 +135,34 @@ impl DecodedQr {
     }
 }
 
+fn is_bidi_or_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 /// Strictly validates that `s` is a safe web URL (`http://` or `https://` ONLY).
 /// Rejects `file://`, `javascript:`, `vbscript:`, `data:`, `cmd:`, `ms-msdt:`,
-/// `ms-settings:`, `search-ms:`, UNC paths, embedded whitespace/control chars,
-/// backslashes, and authority credentials (`user@host`).
+/// `ms-settings:`, `search-ms:`, UNC paths, embedded whitespace/control/BiDi chars,
+/// shell-quoting / RFC-3986-illegal chars (`\`, `"`, `<`, `>`, `{`, `}`, `|`, `^`, `` ` ``),
+/// authority credentials (`user@host`), malformed host labels, and oversized URLs.
 pub fn is_safe_web_url(s: &str) -> bool {
     let trimmed = s.trim();
-    if trimmed.len() != s.len() || trimmed.is_empty() {
+    if trimmed.len() != s.len() || trimmed.is_empty() || trimmed.len() > MAX_SAFE_URL_BYTES {
         return false;
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-    {
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || is_bidi_or_invisible_format(c)
+            || matches!(c, '\\' | '"' | '<' | '>' | '{' | '}' | '|' | '^' | '`')
+    }) {
         return false;
     }
 
@@ -196,14 +213,13 @@ pub fn is_safe_web_url(s: &str) -> bool {
     {
         return false;
     }
-    if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.starts_with('-')
-        || host.ends_with('-')
-        || host.contains("..")
-    {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
         return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
     }
     host.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || !c.is_ascii())
@@ -375,6 +391,9 @@ fn collapse_preview(s: &str, max_chars: usize) -> String {
     let mut prev_ws = false;
     let mut count = 0usize;
     for ch in s.trim().chars() {
+        if is_bidi_or_invisible_format(ch) {
+            continue;
+        }
         if ch.is_control() || ch.is_whitespace() {
             if !prev_ws && !out.is_empty() {
                 out.push(' ');
@@ -395,16 +414,44 @@ fn collapse_preview(s: &str, max_chars: usize) -> String {
 }
 
 /// Decodes the first valid QR code found in an image file on disk (100% offline).
+/// Transparent PNGs (such as black or white QR modules on transparent backgrounds) are
+/// alpha-composited onto white (and black fallback) before grayscale conversion.
 /// Intended to run on a background worker thread only when opening an image in Quick Preview
 /// or as a fallback when Windows OCR returns `no_text`.
 pub fn decode_qr_from_image_path(path: &Path) -> Option<DecodedQr> {
     let dyn_img = image::open(path).ok()?;
+    if dyn_img.color().has_alpha() {
+        let rgba = dyn_img.to_rgba8();
+        if rgba.pixels().any(|p| p.0[3] < 255) {
+            let on_white = composite_rgba_to_luma(&rgba, 255);
+            if let Some(decoded) = decode_qr_from_luma(&on_white) {
+                return Some(decoded);
+            }
+            let on_black = composite_rgba_to_luma(&rgba, 0);
+            return decode_qr_from_luma(&on_black);
+        }
+    }
     let gray = dyn_img.to_luma8();
     decode_qr_from_luma(&gray)
 }
 
-/// Decodes the first valid QR code from an 8-bit grayscale image, handling both normal
-/// dark-on-light QR codes, tightly cropped small QR codes, and dark-mode light-on-dark QR codes.
+fn composite_rgba_to_luma(rgba: &RgbaImage, bg_luma: u8) -> GrayImage {
+    let bg = bg_luma as u32;
+    let mut out = GrayImage::new(rgba.width(), rgba.height());
+    for (dst, src) in out.pixels_mut().zip(rgba.pixels()) {
+        let [r, g, b, a] = src.0;
+        // ITU-R BT.601 integer luminance
+        let fg = (77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32 + 128) >> 8;
+        let alpha = a as u32;
+        let blended = (fg * alpha + bg * (255 - alpha) + 127) / 255;
+        dst.0[0] = blended as u8;
+    }
+    out
+}
+
+/// Decodes the first valid QR code from an 8-bit grayscale image, handling normal
+/// dark-on-light QR codes, tightly cropped (zero quiet-zone) QR codes of any size,
+/// and dark-mode light-on-dark QR codes.
 pub fn decode_qr_from_luma(gray: &GrayImage) -> Option<DecodedQr> {
     if gray.width() < 16 || gray.height() < 16 {
         return None;
@@ -418,12 +465,10 @@ pub fn decode_qr_from_luma(gray: &GrayImage) -> Option<DecodedQr> {
         return Some(decoded);
     }
 
-    // Pass 2: tightly cropped small QR codes (add quiet zone + 2x nearest-neighbor upscale)
-    if img_ref.width() < 300 && img_ref.height() < 300 {
-        let padded = pad_and_upscale_2x(img_ref, 255);
-        if let Some(decoded) = try_decode_gray(&padded) {
-            return Some(decoded);
-        }
+    // Pass 2: tightly cropped QR codes (add quiet zone; also 2x upscale when small)
+    let padded = pad_quiet_zone(img_ref, 255);
+    if let Some(decoded) = try_decode_gray(&padded) {
+        return Some(decoded);
     }
 
     // Pass 3: dark-mode light-on-dark QR codes (invert luminance)
@@ -434,12 +479,10 @@ pub fn decode_qr_from_luma(gray: &GrayImage) -> Option<DecodedQr> {
         return Some(decoded);
     }
 
-    // Pass 4: tightly cropped dark-mode small QR codes
-    if inverted.width() < 300 && inverted.height() < 300 {
-        let padded = pad_and_upscale_2x(&inverted, 255);
-        if let Some(decoded) = try_decode_gray(&padded) {
-            return Some(decoded);
-        }
+    // Pass 4: tightly cropped dark-mode QR codes
+    let padded_inv = pad_quiet_zone(&inverted, 255);
+    if let Some(decoded) = try_decode_gray(&padded_inv) {
+        return Some(decoded);
     }
 
     None
@@ -463,13 +506,22 @@ fn invert_gray(gray: &GrayImage) -> GrayImage {
     out
 }
 
-fn pad_and_upscale_2x(gray: &GrayImage, border_luma: u8) -> GrayImage {
-    let pad = 16u32;
+fn pad_quiet_zone(gray: &GrayImage, border_luma: u8) -> GrayImage {
+    let small = gray.width() < 300 && gray.height() < 300;
+    let pad = if small {
+        16u32
+    } else {
+        (gray.width().min(gray.height()) / 16).clamp(16, 48)
+    };
     let pw = gray.width() + pad * 2;
     let ph = gray.height() + pad * 2;
     let mut canvas = GrayImage::from_pixel(pw, ph, Luma([border_luma]));
     image::imageops::overlay(&mut canvas, gray, pad as i64, pad as i64);
-    image::imageops::resize(&canvas, pw * 2, ph * 2, FilterType::Nearest)
+    if small {
+        image::imageops::resize(&canvas, pw * 2, ph * 2, FilterType::Nearest)
+    } else {
+        canvas
+    }
 }
 
 fn try_decode_gray(gray: &GrayImage) -> Option<DecodedQr> {
@@ -672,5 +724,95 @@ mod tests {
     fn empty_or_whitespace_qr_returns_none() {
         assert!(DecodedQr::parse("").is_none());
         assert!(DecodedQr::parse("   \r\n\t ").is_none());
+    }
+
+    #[test]
+    fn decodes_transparent_png_and_large_zero_quiet_zone_qr() {
+        use image::{Rgba, RgbaImage};
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Black QR modules (0,0,0,255) on transparent black (0,0,0,0)
+        let code = QrCode::new(b"https://sparkclip.app/transparent").expect("encode qr");
+        let side = code.width() as u32;
+        let module_px = 6u32;
+        let quiet = 4u32;
+        let total = (side + quiet * 2) * module_px;
+        let mut rgba = RgbaImage::from_pixel(total, total, Rgba([0, 0, 0, 0]));
+        for y in 0..side {
+            for x in 0..side {
+                if code[(x as usize, y as usize)] == QrColor::Dark {
+                    let bx = (x + quiet) * module_px;
+                    let by = (y + quiet) * module_px;
+                    for dy in 0..module_px {
+                        for dx in 0..module_px {
+                            rgba.put_pixel(bx + dx, by + dy, Rgba([0, 0, 0, 255]));
+                        }
+                    }
+                }
+            }
+        }
+        let trans_dark_path = dir.path().join("qr_trans_dark.png");
+        rgba.save(&trans_dark_path).unwrap();
+        let decoded = decode_qr_from_image_path(&trans_dark_path)
+            .expect("must decode black QR on transparent background");
+        assert_eq!(decoded.raw_text, "https://sparkclip.app/transparent");
+
+        // 2. White QR modules (255,255,255,255) on transparent white (255,255,255,0)
+        let mut rgba_white = RgbaImage::from_pixel(total, total, Rgba([255, 255, 255, 0]));
+        for y in 0..side {
+            for x in 0..side {
+                if code[(x as usize, y as usize)] == QrColor::Dark {
+                    let bx = (x + quiet) * module_px;
+                    let by = (y + quiet) * module_px;
+                    for dy in 0..module_px {
+                        for dx in 0..module_px {
+                            rgba_white.put_pixel(bx + dx, by + dy, Rgba([255, 255, 255, 255]));
+                        }
+                    }
+                }
+            }
+        }
+        let trans_white_path = dir.path().join("qr_trans_white.png");
+        rgba_white.save(&trans_white_path).unwrap();
+        let decoded_w = decode_qr_from_image_path(&trans_white_path)
+            .expect("must decode white QR on transparent background");
+        assert_eq!(decoded_w.raw_text, "https://sparkclip.app/transparent");
+
+        // 3. Large (>= 300px) tightly cropped QR with 0 quiet zone (common on 150-200% DPI screenshots)
+        let large_zero_quiet_path = dir.path().join("qr_large_tight.png");
+        let large_img = render_qr_png("https://sparkclip.app/tight-crop", 16, 0, false);
+        assert!(large_img.width() >= 300 && large_img.height() >= 300);
+        large_img.save(&large_zero_quiet_path).unwrap();
+        let decoded_large = decode_qr_from_image_path(&large_zero_quiet_path)
+            .expect("must decode >=300px tightly cropped QR with 0 quiet zone");
+        assert_eq!(decoded_large.raw_text, "https://sparkclip.app/tight-crop");
+    }
+
+    #[test]
+    fn url_validation_rejects_shell_quote_bidi_bad_labels_and_oversized_urls() {
+        let oversized = format!("https://example.com/{}", "a".repeat(5000));
+        for bad in [
+            r#"https://example.com/"--gpu-launcher=calc"#,
+            "https://example.com/<script>",
+            "https://example.com/a>b",
+            "https://example.com/a|b",
+            "https://example.com/a`b`",
+            "https://example.com/\u{202E}moc.elgoog",
+            "https://example.com/\u{2066}spoof",
+            "https://foo-.example.com",
+            "https://example.-com",
+            oversized.as_str(),
+        ] {
+            assert!(!is_safe_web_url(bad), "MUST reject unsafe URL: {bad:?}");
+            let qr = DecodedQr::parse(bad).unwrap();
+            assert_eq!(qr.safe_open_url(), None);
+        }
+
+        // Preview text strips BiDi spoofing characters and falls back on whitespace SSID
+        let bidi_qr = DecodedQr::parse("hello\u{202E}world").unwrap();
+        assert_eq!(bidi_qr.preview_text(), "helloworld");
+
+        let ws_wifi = DecodedQr::parse("WIFI:S:   ;T:WPA;P:secret;;").unwrap();
+        assert_eq!(ws_wifi.preview_text(), "Wi-Fi");
     }
 }

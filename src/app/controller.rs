@@ -4,8 +4,9 @@ use crate::app::format::{
 };
 use crate::app::runtime_policy::RuntimePolicy;
 use crate::app::workers::{
-    HotkeyUiEvent, OcrUiResult, PasteErrorMailbox, PasteFeedback, PasteMessage, PauseUiEvent,
-    QrMailbox, QrUiResult, TransformMailbox, TransformTarget, TransformUiResult,
+    enqueue_qr_scan_with, HotkeyUiEvent, OcrUiResult, PasteErrorMailbox, PasteFeedback,
+    PasteMessage, PauseUiEvent, QrJob, QrMailbox, QrUiResult, QrWorkerHandle, QrWorkerState,
+    TransformMailbox, TransformTarget, TransformUiResult,
 };
 use crate::config::{
     detect_system_locale_tag, resolve_startup_pause_state, AccentMode, Config, PauseState,
@@ -481,6 +482,7 @@ pub struct Controller {
     pub lifecycle: ImageLifecycle,
     pub paste_error_mailbox: PasteErrorMailbox,
     pub qr_mailbox: QrMailbox,
+    pub qr_worker: QrWorkerHandle,
 
     pub hwnd: isize,
     pub prev_hwnd: isize,
@@ -501,6 +503,7 @@ pub struct Controller {
     pub preview_qr: Option<(i64, DecodedQr)>,
     pub editor_original_text: String,
     pub editor_user_edited: bool,
+    pub editor_sensitive: bool,
     pub editor_ocr_clip_id: Option<i64>,
     pub editor_ocr_image_path: Option<std::path::PathBuf>,
     pub editor_ocr_lang_tag: String,
@@ -514,7 +517,7 @@ pub struct Controller {
     pub draft_limit: Option<usize>,
     pub draft_days: Option<u32>,
     pub ocr_seq: u64,
-    pub qr_seq: u64,
+    pub qr_seq: Arc<AtomicU64>,
     pub transform_seq: u64,
     pub paste_seq: Arc<AtomicU64>,
     pub hotkey_tx_seq: u64,
@@ -558,6 +561,7 @@ impl Controller {
             lifecycle,
             paste_error_mailbox,
             qr_mailbox,
+            qr_worker: Arc::new(Mutex::new(QrWorkerState::default())),
             hwnd: 0,
             prev_hwnd: 0,
             popup_visible: false,
@@ -576,6 +580,7 @@ impl Controller {
             preview_qr: None,
             editor_original_text: String::new(),
             editor_user_edited: false,
+            editor_sensitive: false,
             editor_ocr_clip_id: None,
             editor_ocr_image_path: None,
             editor_ocr_lang_tag: String::new(),
@@ -588,7 +593,7 @@ impl Controller {
             draft_limit: None,
             draft_days: None,
             ocr_seq: 0,
-            qr_seq: 0,
+            qr_seq: Arc::new(AtomicU64::new(0)),
             transform_seq: 0,
             paste_seq: Arc::new(AtomicU64::new(0)),
             hotkey_tx_seq: 0,
@@ -1958,6 +1963,7 @@ impl Controller {
         }
         self.section = target_section.to_string();
         self.preview_item = None;
+        self.clear_editor_ocr_state(app);
         self.clear_preview_qr(app);
         self.pending_focus_clip_id = None;
         self.cancel_pending_transform(app);
@@ -2254,7 +2260,7 @@ impl Controller {
         text: &str,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
-        self.paste_text_and_hide_inner(app, text, None, ctrl_rc);
+        self.paste_text_and_hide_inner(app, text, None, false, ctrl_rc);
     }
 
     pub fn paste_text_if_ready_and_hide(
@@ -2264,7 +2270,38 @@ impl Controller {
         expected_clip_seq: u32,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
-        self.paste_text_and_hide_inner(app, text, Some(expected_clip_seq), ctrl_rc);
+        self.paste_text_and_hide_inner(app, text, Some(expected_clip_seq), false, ctrl_rc);
+    }
+
+    pub fn copy_editor_text(
+        &mut self,
+        app: &AppWindow,
+        text: &str,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        self.cancel_pending_transform(app);
+        let _ = self.next_paste_seq();
+        let ok = if self.editor_sensitive {
+            write_sensitive_text(text).is_written()
+        } else {
+            write_text(text).is_written()
+        };
+        let msg = if ok {
+            self.config.lang.text().copied
+        } else {
+            self.config.lang.text().copy_failed
+        };
+        self.show_notice(app, msg, !ok, false, app.as_weak(), ctrl_rc);
+    }
+
+    pub fn paste_editor_text(
+        &mut self,
+        app: &AppWindow,
+        text: &str,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        let sensitive = self.editor_sensitive;
+        self.paste_text_and_hide_inner(app, text, None, sensitive, ctrl_rc);
     }
 
     fn paste_text_and_hide_inner(
@@ -2272,6 +2309,7 @@ impl Controller {
         app: &AppWindow,
         text: &str,
         expected_clip_seq: Option<u32>,
+        sensitive: bool,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
         self.cancel_pending_transform(app);
@@ -2279,6 +2317,7 @@ impl Controller {
         let prev = self.prev_hwnd;
         let outcome = match expected_clip_seq {
             Some(exp) => write_text_if_ready(text, exp, || true),
+            None if sensitive => write_sensitive_text(text),
             None => write_text(text),
         };
         match outcome {
@@ -2325,6 +2364,7 @@ impl Controller {
         let json_ok = Self::is_text_valid_json(&current);
         self.editor_original_text = original;
         self.editor_user_edited = false;
+        self.editor_sensitive = false;
         app.set_editor_text(current.into());
         app.set_editor_can_reset(can_reset);
         app.set_editor_is_json(json_ok);
@@ -2515,8 +2555,12 @@ impl Controller {
         app.set_ocr_busy(false);
     }
 
+    pub fn current_qr_seq(&self) -> u64 {
+        self.qr_seq.load(Ordering::SeqCst)
+    }
+
     pub fn clear_preview_qr(&mut self, app: &AppWindow) {
-        self.qr_seq = self.qr_seq.wrapping_add(1);
+        self.qr_seq.fetch_add(1, Ordering::SeqCst);
         self.preview_qr = None;
         app.set_qr_detected(false);
         app.set_qr_kind(SharedString::default());
@@ -2555,7 +2599,7 @@ impl Controller {
         let preview_clip_id = self.preview_item.as_ref().map(|r| r.id);
         if !Self::should_accept_qr_result(
             res.req_seq,
-            self.qr_seq,
+            self.current_qr_seq(),
             self.popup_visible,
             &page,
             res.clip_id,
@@ -2703,6 +2747,7 @@ impl Controller {
 
     pub fn clear_editor_ocr_state(&mut self, app: &AppWindow) {
         self.cancel_pending_ocr(app);
+        self.editor_sensitive = false;
         self.editor_ocr_clip_id = None;
         self.editor_ocr_image_path = None;
         self.editor_ocr_lang_tag.clear();
@@ -2927,6 +2972,7 @@ impl Controller {
                 app.set_editor_ocr_active(true);
                 self.sync_ocr_language_options(app);
                 self.open_editor_with_working_copy(app, text.clone(), text);
+                self.editor_sensitive = from_qr && is_sensitive;
                 let msg = if copied {
                     if from_qr {
                         self.config.lang.text().qr_copied
@@ -3141,7 +3187,11 @@ impl Controller {
         let qr_job = if rec.kind == ClipKind::Image {
             rec.image_path
                 .as_deref()
-                .map(|p| (rec.id, std::path::PathBuf::from(p), self.qr_seq))
+                .map(|p| QrJob {
+                    req_seq: self.current_qr_seq(),
+                    clip_id: rec.id,
+                    img_path: std::path::PathBuf::from(p),
+                })
         } else {
             None
         };
@@ -3149,25 +3199,27 @@ impl Controller {
         app.set_page("preview".into());
         app.invoke_focus_search();
 
-        // Silent background offline QR scan ONLY when opening an image clip in Quick Preview
-        if let Some((clip_id, img_path, req_seq)) = qr_job {
+        // Silent background offline QR scan ONLY when opening an image clip in Quick Preview,
+        // coalesced onto a single short-lived worker thread (0 idle threads, max 1 decode in RAM).
+        if let Some(job) = qr_job {
             let mailbox = Arc::clone(&self.qr_mailbox);
+            let qr_seq = Arc::clone(&self.qr_seq);
             let weak_done = app.as_weak();
-            std::thread::spawn(move || {
-                let decoded = decode_qr_from_image_path(&img_path);
-                if let Ok(mut q) = mailbox.lock() {
-                    q.push_back(QrUiResult {
-                        req_seq,
-                        clip_id,
-                        decoded,
+            enqueue_qr_scan_with(
+                &self.qr_worker,
+                qr_seq,
+                mailbox,
+                job,
+                decode_qr_from_image_path,
+                move || {
+                    let weak = weak_done.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak.upgrade() {
+                            app.invoke_section_changed("__qr_done".into());
+                        }
                     });
-                }
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(app) = weak_done.upgrade() {
-                        app.invoke_section_changed("__qr_done".into());
-                    }
-                });
-            });
+                },
+            );
         }
     }
 
@@ -4419,7 +4471,7 @@ mod tests {
 
             c.popup_visible = true;
             c.open_preview_for(&app, rec_a);
-            let seq_a = c.qr_seq;
+            let seq_a = c.current_qr_seq();
             assert!(!app.get_qr_detected());
 
             let url_qr = DecodedQr::parse("https://sparkclip.app").unwrap();
@@ -4479,7 +4531,7 @@ mod tests {
             assert!(!app.get_qr_detected());
 
             // Hidden popup discards late QR results
-            let seq_b = c.qr_seq;
+            let seq_b = c.current_qr_seq();
             c.popup_visible = false;
             c.handle_qr_ui_result(
                 QrUiResult {
@@ -4490,6 +4542,14 @@ mod tests {
                 &app,
             );
             assert!(!app.get_qr_detected());
+
+            // Editor sensitive flag resets on normal working-copy open and clear_editor_ocr_state
+            c.editor_sensitive = true;
+            c.clear_editor_ocr_state(&app);
+            assert!(!c.editor_sensitive);
+            c.editor_sensitive = true;
+            c.open_editor_with_working_copy(&app, "plain".into(), "plain".into());
+            assert!(!c.editor_sensitive);
         }
     }
 
