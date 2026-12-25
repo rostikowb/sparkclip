@@ -12,6 +12,7 @@ use crate::diagnostics;
 use crate::i18n::Language;
 use crate::search::catalog::{find_glyph, GlyphGroup, GlyphItem, EMOJI_GROUPS, SYMBOL_GROUPS};
 use crate::search::fuzzy::{match_score, normalize};
+use crate::search::query::parse_search_query;
 use crate::storage::classifier::{parse_css_color, ClipKind};
 use crate::storage::db::{ClipRecord, ClipSummary, Database};
 use crate::storage::image_lifecycle::ImageLifecycle;
@@ -223,6 +224,66 @@ pub fn persist_pause_state_to_config(
         candidate.needs_privacy_confirmation = true;
     }
     persist(&candidate).is_ok()
+}
+
+/// Filters and ranks `all_records` using structured search operators (`app:`, `type:`,
+/// `is:pinned`, `is:json`), the UI type dropdown filter, and optional SQLite Deep Search.
+/// Structured filters apply to Deep Search results as well, and `deep_search` is skipped
+/// completely when free text is empty (filter-only queries).
+pub fn filter_clip_summaries(
+    all_records: &[ClipSummary],
+    only_pinned: bool,
+    ui_type_filter: &str,
+    raw_query: &str,
+    mut deep_search: impl FnMut(&str) -> std::collections::HashSet<i64>,
+) -> Vec<ClipSummary> {
+    let parsed = parse_search_query(raw_query);
+    let deep_hits = if parsed.should_run_deep_search(ui_type_filter) {
+        deep_search(&parsed.free_text)
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    let mut matches: Vec<(usize, usize, ClipSummary)> = all_records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            (!only_pinned || r.pinned)
+                && (ui_type_filter == "all" || r.kind.as_str() == ui_type_filter)
+                && parsed.matches_summary(r)
+        })
+        .filter_map(|(order, r)| {
+            if !parsed.has_free_text() {
+                return Some((0, order, r.clone()));
+            }
+            let hay = match r.kind {
+                ClipKind::Image => format!(
+                    "{} {} {}x{}",
+                    crate::i18n::IMAGE_TERMS,
+                    r.source_app, r.image_width, r.image_height
+                ),
+                _ => format!(
+                    "{} {} {}",
+                    r.plain_preview(),
+                    r.source_app,
+                    r.language.as_deref().unwrap_or("")
+                ),
+            };
+            if let Some(score) = match_score(&hay, &parsed.free_text) {
+                Some((score, order, r.clone()))
+            } else if deep_hits.contains(&r.id) {
+                Some((2, order, r.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if parsed.has_free_text() {
+        matches.sort_by_key(|(score, order, _)| (*score, *order));
+    }
+
+    matches.into_iter().map(|(_, _, r)| r).collect()
 }
 
 pub const MAIN_HOTKEY_PRESETS: [&str; 4] = ["Win+V", "Alt+V", "Ctrl+Shift+V", "Ctrl+`"];
@@ -1211,69 +1272,33 @@ impl Controller {
         app.set_search_query(query_raw.clone().into());
         app.set_type_filter(filter.clone().into());
 
-        let q = normalize(query_raw.trim());
         let lang = self.config.lang;
 
         if self.is_picker() {
+            let q = normalize(query_raw.trim());
             self.render_picker(app, &q, lang);
         } else {
-            self.render_clips(app, &q, &filter);
+            self.render_clips(app, &query_raw, &filter);
         }
 
         self.sync_settings_props_light(app);
     }
 
-    fn render_clips(&mut self, app: &AppWindow, q: &str, filter: &str) {
+    fn render_clips(&mut self, app: &AppWindow, raw_query: &str, filter: &str) {
         let only_pinned = self.section == "pinned";
-        let deep_hits = if !q.is_empty() && filter != "image" && filter != "color" {
-            self.db
-                .lock()
-                .ok()
-                .and_then(|d| d.search_deep_ids(q).ok())
-                .unwrap_or_default()
-        } else {
-            std::collections::HashSet::new()
-        };
-
-        let mut matches: Vec<(usize, usize, ClipSummary)> = self
-            .all_records
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                (!only_pinned || r.pinned) && (filter == "all" || r.kind.as_str() == filter)
-            })
-            .filter_map(|(order, r)| {
-                if q.is_empty() {
-                    return Some((0, order, r.clone()));
-                }
-                let hay = match r.kind {
-                    ClipKind::Image => format!(
-                        "{} {} {}x{}",
-                        crate::i18n::IMAGE_TERMS,
-                        r.source_app, r.image_width, r.image_height
-                    ),
-                    _ => format!(
-                        "{} {} {}",
-                        r.plain_preview(),
-                        r.source_app,
-                        r.language.as_deref().unwrap_or("")
-                    ),
-                };
-                if let Some(score) = match_score(&hay, q) {
-                    Some((score, order, r.clone()))
-                } else if deep_hits.contains(&r.id) {
-                    Some((2, order, r.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if !q.is_empty() {
-            matches.sort_by_key(|(score, order, _)| (*score, *order));
-        }
-
-        self.shown_clips = matches.into_iter().map(|(_, _, r)| r).collect();
+        let db = Arc::clone(&self.db);
+        self.shown_clips = filter_clip_summaries(
+            &self.all_records,
+            only_pinned,
+            filter,
+            raw_query,
+            |free_text| {
+                db.lock()
+                    .ok()
+                    .and_then(|d| d.search_deep_ids(free_text).ok())
+                    .unwrap_or_default()
+            },
+        );
         let count = self.shown_clips.len();
 
         let sel = if count == 0 {
@@ -2482,5 +2507,77 @@ mod tests {
             Some(42),
             &editor_target
         ));
+    }
+
+    #[test]
+    fn structured_search_filters_deep_search_and_skips_db_for_filter_only_queries() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("h.db"), &dir.path().join("img")).unwrap();
+
+        let long_pad = "x".repeat(700);
+        let vscode_deep_code =
+            format!("pub fn main() -> i32 {{ /* {long_pad} */ let mut secret = \"NEEDLE_SQL\"; 0 }}");
+        let chrome_deep_text = format!("Article intro {long_pad} mentions NEEDLE_SQL at end");
+        let json_pinned = r#"{"env": "prod", "version": 2}"#;
+        let oversized_json = format!(r#"{{"blob":"{}"}}"#, "a".repeat(520 * 1024));
+        let chrome_url = "https://example.com:8080/docs?at=14:35";
+        let literal_op_text = "Tip: type is:pinned to filter pinned clips";
+
+        let id_vscode = db.insert_text(&vscode_deep_code, "Visual Studio Code").unwrap();
+        let id_chrome_deep = db.insert_text(&chrome_deep_text, "Google Chrome").unwrap();
+        let id_json_pin = db.insert_text(json_pinned, "Postman").unwrap();
+        db.toggle_pin(id_json_pin).unwrap();
+        let _id_big_json = db.insert_text(&oversized_json, "Postman").unwrap();
+        let id_url = db.insert_text(chrome_url, "Google Chrome").unwrap();
+        let id_literal = db.insert_text(literal_op_text, "Notepad").unwrap();
+
+        let summaries = db.list_summaries().unwrap();
+        let deep_calls = AtomicUsize::new(0);
+        let run = |q: &str| {
+            filter_clip_summaries(&summaries, false, "all", q, |free| {
+                deep_calls.fetch_add(1, Ordering::SeqCst);
+                db.search_deep_ids(free).unwrap()
+            })
+        };
+
+        // 1. Filter-only queries MUST skip SQLite Deep Search completely
+        let pinned_json = run("is:pinned is:json");
+        assert_eq!(deep_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pinned_json.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_json_pin]);
+
+        // is:json excludes >512 KiB JSON (not recognized as is_json by SparkClip)
+        let all_json = run("is:json");
+        assert_eq!(deep_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(all_json.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_json_pin]);
+
+        let chrome_urls = run("app:chrome type:url");
+        assert_eq!(deep_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(chrome_urls.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_url]);
+
+        let vscode_only = run(r#"app:"Visual Studio Code""#);
+        assert_eq!(deep_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(vscode_only.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_vscode]);
+
+        // 2. Structured filters MUST apply to Deep Search results too
+        let deep_filtered = run(r#"app:"Visual Studio Code" type:code NEEDLE_SQL"#);
+        assert_eq!(deep_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            deep_filtered.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![id_vscode],
+            "Chrome deep-search hit must be excluded by app/type filters"
+        );
+
+        let deep_all = run("NEEDLE_SQL");
+        let deep_ids: Vec<i64> = deep_all.iter().map(|r| r.id).collect();
+        assert!(deep_ids.contains(&id_vscode) && deep_ids.contains(&id_chrome_deep));
+
+        // 3. Normal colon search & quoted literal operator text
+        let colon_res = run("https://example.com:8080 14:35");
+        assert_eq!(colon_res.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_url]);
+
+        let literal_res = run(r#""is:pinned""#);
+        assert_eq!(literal_res.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_literal]);
     }
 }
