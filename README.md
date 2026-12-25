@@ -32,7 +32,7 @@ Ultra-fast clipboard history, pinned snippets, offline image OCR, smart text tra
 
 Windows 11's built-in input host (`TextInputHost.exe` + `cbdhsvc`, powering `Win + V` & `Win + .`) routinely balloons to **hundreds of MB of RAM** over a work session and hesitates every time you press the shortcut. Most alternatives pull in **Electron**, **WebView2**, or **Qt** — trading one bloated runtime for another.
 
-SparkClip is a **single standalone ~11 MB Windows binary** powered by native Win32 hooks, Direct3D 11 + DirectComposition flip-model presentation, SQLite WAL, and O(1) virtualized lists — **zero WebView2, zero `wgpu`/OpenGL bloat, zero telemetry**.
+SparkClip is a **single standalone ~12.5 MB Windows binary** powered by native Win32 hooks, Direct3D 11 + DirectComposition flip-model presentation, SQLite WAL, and O(1) virtualized lists — **zero WebView2, zero `wgpu`/OpenGL bloat, zero telemetry**.
 
 <p align="center">
   <img src="docs/assets/ram-benchmark.svg" alt="Idle Private RAM Comparison Chart" width="760"/>

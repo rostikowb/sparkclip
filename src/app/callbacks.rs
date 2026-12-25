@@ -994,7 +994,9 @@ fn register_preview_editor_and_tools_callbacks(
                     None,
                 );
                 let qr_fallback = if output.result.as_ref().is_err_and(|e| e == "no_text") {
-                    cached_qr.or_else(|| crate::qr::decode_qr_from_image_path(&img_path))
+                    cached_qr
+                        .or_else(|| crate::qr::decode_qr_from_image_path(&img_path))
+                        .filter(|qr| !qr.is_sensitive())
                 } else {
                     None
                 };

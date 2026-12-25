@@ -503,7 +503,6 @@ pub struct Controller {
     pub preview_qr: Option<(i64, DecodedQr)>,
     pub editor_original_text: String,
     pub editor_user_edited: bool,
-    pub editor_sensitive: bool,
     pub editor_ocr_clip_id: Option<i64>,
     pub editor_ocr_image_path: Option<std::path::PathBuf>,
     pub editor_ocr_lang_tag: String,
@@ -580,7 +579,6 @@ impl Controller {
             preview_qr: None,
             editor_original_text: String::new(),
             editor_user_edited: false,
-            editor_sensitive: false,
             editor_ocr_clip_id: None,
             editor_ocr_image_path: None,
             editor_ocr_lang_tag: String::new(),
@@ -2260,7 +2258,7 @@ impl Controller {
         text: &str,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
-        self.paste_text_and_hide_inner(app, text, None, false, ctrl_rc);
+        self.paste_text_and_hide_inner(app, text, None, ctrl_rc);
     }
 
     pub fn paste_text_if_ready_and_hide(
@@ -2270,7 +2268,7 @@ impl Controller {
         expected_clip_seq: u32,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
-        self.paste_text_and_hide_inner(app, text, Some(expected_clip_seq), false, ctrl_rc);
+        self.paste_text_and_hide_inner(app, text, Some(expected_clip_seq), ctrl_rc);
     }
 
     pub fn copy_editor_text(
@@ -2281,11 +2279,7 @@ impl Controller {
     ) {
         self.cancel_pending_transform(app);
         let _ = self.next_paste_seq();
-        let ok = if self.editor_sensitive {
-            write_sensitive_text(text).is_written()
-        } else {
-            write_text(text).is_written()
-        };
+        let ok = write_text(text).is_written();
         let msg = if ok {
             self.config.lang.text().copied
         } else {
@@ -2300,8 +2294,7 @@ impl Controller {
         text: &str,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
-        let sensitive = self.editor_sensitive;
-        self.paste_text_and_hide_inner(app, text, None, sensitive, ctrl_rc);
+        self.paste_text_and_hide_inner(app, text, None, ctrl_rc);
     }
 
     fn paste_text_and_hide_inner(
@@ -2309,7 +2302,6 @@ impl Controller {
         app: &AppWindow,
         text: &str,
         expected_clip_seq: Option<u32>,
-        sensitive: bool,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
         self.cancel_pending_transform(app);
@@ -2317,7 +2309,6 @@ impl Controller {
         let prev = self.prev_hwnd;
         let outcome = match expected_clip_seq {
             Some(exp) => write_text_if_ready(text, exp, || true),
-            None if sensitive => write_sensitive_text(text),
             None => write_text(text),
         };
         match outcome {
@@ -2364,7 +2355,6 @@ impl Controller {
         let json_ok = Self::is_text_valid_json(&current);
         self.editor_original_text = original;
         self.editor_user_edited = false;
-        self.editor_sensitive = false;
         app.set_editor_text(current.into());
         app.set_editor_can_reset(can_reset);
         app.set_editor_is_json(json_ok);
@@ -2647,7 +2637,14 @@ impl Controller {
         }
     }
 
-    pub fn copy_preview_qr(&mut self, app: &AppWindow, ctrl_rc: &Rc<RefCell<Controller>>) {
+    fn copy_preview_qr_with<F>(
+        &mut self,
+        app: &AppWindow,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+        write_fn: F,
+    ) where
+        F: FnOnce(&mut Self, &str, bool) -> ClipboardWriteOutcome,
+    {
         let Some((payload, sensitive, is_wifi_pass)) = self.current_preview_qr().map(|qr| {
             (
                 qr.copy_payload().to_string(),
@@ -2657,9 +2654,11 @@ impl Controller {
         }) else {
             return;
         };
-        let ok = self
-            .write_qr_payload_to_clipboard(&payload, sensitive)
-            .is_written();
+        // Cancel any in-flight OCR so a stale OCR completion cannot overwrite the
+        // freshly copied QR payload or hijack the view into the Editor.
+        self.cancel_pending_ocr(app);
+        self.cancel_pending_transform(app);
+        let ok = write_fn(self, &payload, sensitive).is_written();
         let t = self.config.lang.text();
         let msg = if ok {
             if is_wifi_pass {
@@ -2673,6 +2672,12 @@ impl Controller {
         self.show_notice(app, msg, !ok, false, app.as_weak(), ctrl_rc);
     }
 
+    pub fn copy_preview_qr(&mut self, app: &AppWindow, ctrl_rc: &Rc<RefCell<Controller>>) {
+        self.copy_preview_qr_with(app, ctrl_rc, |ctrl, payload, sensitive| {
+            ctrl.write_qr_payload_to_clipboard(payload, sensitive)
+        });
+    }
+
     pub fn paste_preview_qr(&mut self, app: &AppWindow, ctrl_rc: &Rc<RefCell<Controller>>) {
         let Some((payload, sensitive)) = self
             .current_preview_qr()
@@ -2680,6 +2685,7 @@ impl Controller {
         else {
             return;
         };
+        self.cancel_pending_ocr(app);
         self.cancel_pending_transform(app);
         let prev = self.prev_hwnd;
         let outcome = self.write_qr_payload_to_clipboard(&payload, sensitive);
@@ -2699,55 +2705,32 @@ impl Controller {
         }
     }
 
-    /// Resolves initial OCR output with an optional QR fallback when Windows OCR finds
-    /// `no_text`. Returns `Ok((text, from_qr, is_sensitive))` or `Err(original_err)`.
+    /// Resolves initial OCR output with an optional non-sensitive QR fallback when Windows OCR
+    /// finds `no_text`. Sensitive QR payloads (Wi-Fi passwords, `otpauth://` URIs) are NEVER
+    /// returned as an OCR fallback into the Editor because Quick Preview already provides
+    /// dedicated privacy-marked Copy/Paste actions while Slint's Editor `Ctrl+C`/`Ctrl+X`
+    /// writes through `Platform::set_clipboard_text`.
+    /// Returns `Ok((text, from_qr))` or `Err(original_err)`.
     pub fn resolve_ocr_text_with_qr_fallback(
         ocr_result: Result<String, String>,
         qr_fallback: Option<DecodedQr>,
-    ) -> Result<(String, bool, bool), String> {
+    ) -> Result<(String, bool), String> {
         match ocr_result {
-            Ok(text) => Ok((text, false, false)),
+            Ok(text) => Ok((text, false)),
             Err(err) => {
                 if err == "no_text"
                     && let Some(qr) = qr_fallback
+                    && !qr.is_sensitive()
                 {
-                    let sensitive = qr.is_sensitive();
-                    return Ok((qr.raw_text, true, sensitive));
+                    return Ok((qr.raw_text, true));
                 }
                 Err(err)
             }
         }
     }
 
-    /// Privacy gate for initial OCR & QR-fallback history insertion:
-    /// sensitive QR payloads (Wi-Fi passwords, `otpauth://` URIs) are NEVER inserted into
-    /// SQLite; non-sensitive results follow the exact existing OCR privacy/pause rules.
-    #[allow(clippy::too_many_arguments)]
-    pub fn should_insert_ocr_or_qr_result(
-        is_sensitive: bool,
-        was_paused_before_copy: bool,
-        capture_epoch_before_copy: u64,
-        paused_now: bool,
-        capture_epoch_now: u64,
-        capture_allowed: bool,
-        src_app: &str,
-        excluded_apps: &[String],
-    ) -> bool {
-        !is_sensitive
-            && Self::should_insert_initial_ocr_result(
-                was_paused_before_copy,
-                capture_epoch_before_copy,
-                paused_now,
-                capture_epoch_now,
-                capture_allowed,
-                src_app,
-                excluded_apps,
-            )
-    }
-
     pub fn clear_editor_ocr_state(&mut self, app: &AppWindow) {
         self.cancel_pending_ocr(app);
-        self.editor_sensitive = false;
         self.editor_ocr_clip_id = None;
         self.editor_ocr_image_path = None;
         self.editor_ocr_lang_tag.clear();
@@ -2927,27 +2910,22 @@ impl Controller {
             Self::resolve_ocr_text_with_qr_fallback(res.output.result, res.qr_fallback.or(cached_qr));
 
         match resolved {
-            Ok((text, from_qr, is_sensitive)) => {
+            Ok((text, from_qr)) => {
                 // Capture pause state & CAPTURE_EPOCH BEFORE copying so an auto-resume
                 // arriving before db.lock() can never insert text copied during pause.
                 let was_paused_before_copy = is_recording_paused();
                 let capture_epoch_before_copy = current_capture_epoch();
                 let _ = self.next_paste_seq();
-                let copied = if is_sensitive {
-                    write_sensitive_text(&text).is_written()
-                } else {
-                    let out = write_text(&text);
-                    if from_qr && let ClipboardWriteOutcome::Written(seq) = out {
-                        mark_capture_boundary(seq);
-                    }
-                    out.is_written()
-                };
+                let out = write_text(&text);
+                if from_qr && let ClipboardWriteOutcome::Written(seq) = out {
+                    mark_capture_boundary(seq);
+                }
+                let copied = out.is_written();
                 // Acquire Database lock BEFORE RuntimePolicy lock (R3-02) and enforce
-                // sensitive-QR exclusion plus pause, CAPTURE_EPOCH, Safe Mode, and excluded_apps rules.
+                // pause, CAPTURE_EPOCH, Safe Mode, and excluded_apps rules.
                 let inserted = if let Ok(d) = self.db.lock() {
                     let priv_snap = self.policy.privacy_snapshot();
-                    if Self::should_insert_ocr_or_qr_result(
-                        is_sensitive,
+                    if Self::should_insert_initial_ocr_result(
                         was_paused_before_copy,
                         capture_epoch_before_copy,
                         is_recording_paused(),
@@ -2972,7 +2950,6 @@ impl Controller {
                 app.set_editor_ocr_active(true);
                 self.sync_ocr_language_options(app);
                 self.open_editor_with_working_copy(app, text.clone(), text);
-                self.editor_sensitive = from_qr && is_sensitive;
                 let msg = if copied {
                     if from_qr {
                         self.config.lang.text().qr_copied
@@ -4543,13 +4520,142 @@ mod tests {
             );
             assert!(!app.get_qr_detected());
 
-            // Editor sensitive flag resets on normal working-copy open and clear_editor_ocr_state
-            c.editor_sensitive = true;
-            c.clear_editor_ocr_state(&app);
-            assert!(!c.editor_sensitive);
-            c.editor_sensitive = true;
-            c.open_editor_with_working_copy(&app, "plain".into(), "plain".into());
-            assert!(!c.editor_sensitive);
+            // P2: QR Copy must cancel any in-flight OCR so a stale OCR completion
+            // cannot overwrite a freshly copied QR secret or switch to Editor.
+            let rec_qr = c.load_full_record(id_a).expect("rec a for qr copy");
+            c.popup_visible = true;
+            c.open_preview_for(&app, rec_qr);
+            let seq_wifi = c.current_qr_seq();
+            let wifi_qr =
+                DecodedQr::parse("\u{FEFF}WIFI:T:WPA;S:Київ_5G;P:секрет123;;").unwrap();
+            c.handle_qr_ui_result(
+                QrUiResult {
+                    req_seq: seq_wifi,
+                    clip_id: id_a,
+                    decoded: Some(wifi_qr.clone()),
+                },
+                &app,
+            );
+            assert!(app.get_qr_detected());
+
+            app.set_editor_text(SharedString::default());
+            c.ocr_seq = c.ocr_seq.wrapping_add(1);
+            let stale_ocr_seq = c.ocr_seq;
+            app.set_ocr_busy(true);
+
+            let mut captured_copy: Option<(String, bool)> = None;
+            c.copy_preview_qr_with(&app, &ctrl_rc, |_, payload, sensitive| {
+                captured_copy = Some((payload.to_string(), sensitive));
+                ClipboardWriteOutcome::Written(777)
+            });
+            assert_eq!(captured_copy, Some(("секрет123".to_string(), true)));
+            assert_ne!(
+                c.ocr_seq, stale_ocr_seq,
+                "QR Copy must bump ocr_seq to cancel in-flight OCR"
+            );
+            assert!(!app.get_ocr_busy(), "QR Copy must clear ocr_busy");
+            c.notice_timer.stop();
+
+            // Deliver stale OCR completion with old seq: must be ignored completely
+            let db_before_stale = c.db.lock().unwrap().list_all().unwrap().len();
+            c.handle_ocr_ui_result(
+                OcrUiResult {
+                    req_seq: stale_ocr_seq,
+                    clip_id: id_a,
+                    image_path: std::path::PathBuf::from("dummy.png"),
+                    src_app: "Snipping Tool".into(),
+                    requested_lang: String::new(),
+                    is_rerun: false,
+                    output: crate::win32::ocr::OcrRunOutput {
+                        result: Ok("Stale OCR text".into()),
+                        installed_languages: Vec::new(),
+                        had_untested_languages: false,
+                    },
+                    qr_fallback: None,
+                },
+                &app,
+                &ctrl_rc,
+            );
+            assert_eq!(
+                app.get_page().as_str(),
+                "preview",
+                "Stale OCR result after QR Copy must not open Editor"
+            );
+            assert!(app.get_editor_text().is_empty());
+            assert_eq!(
+                c.db.lock().unwrap().list_all().unwrap().len(),
+                db_before_stale
+            );
+
+            // P1: Sensitive QR (Wi-Fi with password / otpauth://) must NEVER be opened
+            // in Editor or inserted into SQLite via OCR fallback, even when matching seq
+            // and even when passed via qr_fallback or cached preview_qr.
+            for (label, sensitive_qr) in [
+                ("wifi", wifi_qr),
+                (
+                    "otp",
+                    DecodedQr::parse(
+                        "\u{FEFF}otpauth://totp/Дія:u@example.ua?secret=JBSWY3DPEHPK3PXP&issuer=Дія",
+                    )
+                    .unwrap(),
+                ),
+            ] {
+                let rec_s = c.load_full_record(id_a).expect("rec a");
+                c.popup_visible = true;
+                c.open_preview_for(&app, rec_s);
+                let seq_s = c.current_qr_seq();
+                c.handle_qr_ui_result(
+                    QrUiResult {
+                        req_seq: seq_s,
+                        clip_id: id_a,
+                        decoded: Some(sensitive_qr.clone()),
+                    },
+                    &app,
+                );
+                for (case_label, qr_fallback_opt) in [
+                    ("direct-fallback", Some(sensitive_qr.clone())),
+                    ("cached-preview-qr", None),
+                ] {
+                    app.set_editor_text(SharedString::default());
+                    c.ocr_seq = c.ocr_seq.wrapping_add(1);
+                    let cur_ocr_seq = c.ocr_seq;
+                    let db_before = c.db.lock().unwrap().list_all().unwrap().len();
+
+                    c.handle_ocr_ui_result(
+                        OcrUiResult {
+                            req_seq: cur_ocr_seq,
+                            clip_id: id_a,
+                            image_path: std::path::PathBuf::from("dummy.png"),
+                            src_app: "Snipping Tool".into(),
+                            requested_lang: String::new(),
+                            is_rerun: false,
+                            output: crate::win32::ocr::OcrRunOutput {
+                                result: Err("no_text".into()),
+                                installed_languages: Vec::new(),
+                                had_untested_languages: false,
+                            },
+                            qr_fallback: qr_fallback_opt,
+                        },
+                        &app,
+                        &ctrl_rc,
+                    );
+                    assert_eq!(
+                        app.get_page().as_str(),
+                        "preview",
+                        "Sensitive QR ({label}/{case_label}) must NEVER open Editor via OCR fallback"
+                    );
+                    assert!(
+                        app.get_editor_text().is_empty(),
+                        "Sensitive QR ({label}/{case_label}) payload must NEVER enter Editor"
+                    );
+                    assert_eq!(
+                        c.db.lock().unwrap().list_all().unwrap().len(),
+                        db_before,
+                        "Sensitive QR ({label}/{case_label}) must NEVER enter SQLite via OCR fallback"
+                    );
+                    c.notice_timer.stop();
+                }
+            }
         }
     }
 
@@ -4570,7 +4676,7 @@ mod tests {
                 Ok("Hello OCR".into()),
                 Some(url_qr.clone())
             ),
-            Ok(("Hello OCR".into(), false, false))
+            Ok(("Hello OCR".into(), false))
         );
 
         // OCR returned `no_text` with non-sensitive QR -> falls back cleanly to QR text
@@ -4579,27 +4685,44 @@ mod tests {
                 Err("no_text".into()),
                 Some(url_qr)
             ),
-            Ok(("https://example.com".into(), true, false))
+            Ok(("https://example.com".into(), true))
         );
 
-        // OCR returned `no_text` with sensitive Wi-Fi / otpauth QR -> marks sensitive = true
-        let wifi_qr = DecodedQr::parse("WIFI:T:WPA;S:Home;P:secret123;;").unwrap();
+        let open_wifi = DecodedQr::parse("WIFI:S:Airport Free WiFi;T:nopass;;").unwrap();
         assert_eq!(
             Controller::resolve_ocr_text_with_qr_fallback(
                 Err("no_text".into()),
-                Some(wifi_qr)
+                Some(open_wifi)
             ),
-            Ok(("WIFI:T:WPA;S:Home;P:secret123;;".into(), true, true))
+            Ok(("WIFI:S:Airport Free WiFi;T:nopass;;".into(), true))
         );
 
-        let otp_qr = DecodedQr::parse("otpauth://totp/Acme:u@e.com?secret=ABCDEF").unwrap();
+        let plain_ws_qr = DecodedQr::parse("  code line\n").unwrap();
         assert_eq!(
             Controller::resolve_ocr_text_with_qr_fallback(
                 Err("no_text".into()),
-                Some(otp_qr)
+                Some(plain_ws_qr)
             ),
-            Ok(("otpauth://totp/Acme:u@e.com?secret=ABCDEF".into(), true, true))
+            Ok(("  code line\n".into(), true))
         );
+
+        // OCR returned `no_text` with sensitive Wi-Fi / otpauth QR (with or without BOM)
+        // -> NEVER returned as OCR fallback into Editor; preserves `Err("no_text")`.
+        for raw_sensitive in [
+            "WIFI:T:WPA;S:Home;P:secret123;;",
+            "\u{FEFF}WIFI:T:WPA;S:Київ_5G;P:пароль123;;",
+            "otpauth://totp/Acme:u@e.com?secret=ABCDEF",
+            "\u{FEFF}otpauth://totp/Дія:u@example.ua?secret=JBSWY3DPEHPK3PXP&issuer=Дія",
+            "\u{FEFF}otpauth-migration://offline?data=SECRET_BLOB",
+        ] {
+            let qr = DecodedQr::parse(raw_sensitive).unwrap();
+            assert!(qr.is_sensitive(), "expected sensitive QR: {raw_sensitive}");
+            assert_eq!(
+                Controller::resolve_ocr_text_with_qr_fallback(Err("no_text".into()), Some(qr)),
+                Err("no_text".into()),
+                "sensitive QR must NEVER fall back into Editor: {raw_sensitive}"
+            );
+        }
 
         // OCR returned `no_text` with no QR -> preserves `no_text`
         assert_eq!(
@@ -4616,24 +4739,5 @@ mod tests {
             ),
             Err("no_language_pack".into())
         );
-
-        // Privacy gate: sensitive QR fallback is NEVER inserted into history.db even when recording
-        let excluded = vec!["KeePassXC.exe".to_string()];
-        assert!(!Controller::should_insert_ocr_or_qr_result(
-            true, false, 1, false, 1, true, "SnippingTool.exe", &excluded
-        ));
-        // Non-sensitive QR fallback respects existing OCR pause/SafeMode/excluded_apps rules
-        assert!(Controller::should_insert_ocr_or_qr_result(
-            false, false, 1, false, 1, true, "SnippingTool.exe", &excluded
-        ));
-        assert!(!Controller::should_insert_ocr_or_qr_result(
-            false, true, 1, false, 1, true, "SnippingTool.exe", &excluded
-        ));
-        assert!(!Controller::should_insert_ocr_or_qr_result(
-            false, false, 1, false, 1, false, "SnippingTool.exe", &excluded
-        ));
-        assert!(!Controller::should_insert_ocr_or_qr_result(
-            false, false, 1, false, 1, true, "KeePassXC.exe", &excluded
-        ));
     }
 }

@@ -27,7 +27,7 @@ fn privacy_formats() -> &'static PrivacyFormats {
                 "ExcludeClipboardContentFromMonitorProcessing"
             )),
             can_include_history: RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
-            can_upload_cloud: RegisterClipboardFormatW(w!("CanUploadClipboardContentToCloud")),
+            can_upload_cloud: RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
             viewer_ignore: RegisterClipboardFormatW(w!("Clipboard Viewer Ignore")),
             concealed: RegisterClipboardFormatW(w!("org.nspasteboard.ConcealedType")),
         }
@@ -66,10 +66,10 @@ pub unsafe fn is_open_clipboard_sensitive() -> bool {
 }
 
 /// Marks the currently open clipboard (`OpenClipboard` succeeded) with Windows'
-/// standard privacy formats (`ExcludeClipboardContentFromMonitorProcessing` and
-/// `CanIncludeInClipboardHistory = 0`) so neither Windows Clipboard History / cloud sync
-/// nor third-party clipboard monitors record sensitive secrets (e.g. Wi-Fi passwords or
-/// `otpauth://` 2FA URIs copied from QR codes).
+/// standard privacy formats (`ExcludeClipboardContentFromMonitorProcessing`,
+/// `CanIncludeInClipboardHistory = 0`, and `CanUploadToCloudClipboard = 0`) so neither
+/// Windows Clipboard History / cloud sync nor third-party clipboard monitors record
+/// sensitive secrets (e.g. Wi-Fi passwords or `otpauth://` 2FA URIs copied from QR codes).
 pub unsafe fn mark_open_clipboard_sensitive() {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::SetClipboardData;
@@ -212,5 +212,18 @@ mod tests {
             &["KeePassXC.exe".to_string(), "1Password.exe".to_string()]
         ));
         assert!(!is_app_excluded("chrome.exe", &["KeePassXC.exe".to_string()]));
+    }
+
+    #[test]
+    fn registers_microsoft_documented_cloud_clipboard_format_name() {
+        use windows::Win32::System::DataExchange::GetClipboardFormatNameW;
+
+        let fmt = privacy_formats().can_upload_cloud;
+        assert_ne!(fmt, 0, "CanUploadToCloudClipboard format must register");
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClipboardFormatNameW(fmt, &mut buf) };
+        assert!(len > 0);
+        let name = String::from_utf16_lossy(&buf[..len as usize]);
+        assert_eq!(name, "CanUploadToCloudClipboard");
     }
 }
