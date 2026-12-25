@@ -2,16 +2,22 @@
 
 All notable changes to **SparkClip** are documented in this file.
 
-## [0.2.0] - 2026-12-24
+## [0.2.0] - 2026-12-25
 
 ### Highlights
 - **30 languages, up from 2.** SparkClip detects your Windows display language on first launch. You can change it in **Settings → Language**. Upgrading keeps your existing choice.
+- **Named Pinned Snippets (`F2`).** Give any pinned clip (text, code, URL, color, screenshot, or file) a custom name up to 64 characters via context menu → **Rename** or `F2`. Custom names display above the content preview while pinned, work with search and structured filters, survive re-copying, Undo, and Move to top after use, and stay saved if you unpin and later re-pin. `Enter` always pastes the original clipboard content.
+- **Structured Search Filters.** Narrow clipboard history right from the search box with `app:` (e.g. `app:"Visual Studio Code"`), `type:` (`text`, `image`, `code`, `url`, `color`, `file`), `is:pinned`, and `is:json`, combined with free text or SQLite Deep Search. Normal colons (`https://...`, `14:35`, `std::vec`) and quoted literals (`"is:pinned"`) stay plain text. *Note: `is:json` matches valid JSON clips up to 512 KiB.*
+- **Expanded Text Transforms & Editor Chaining.** Added **Remove duplicate lines**, **Remove empty lines**, **Sort lines A–Z / Z–A**, **Join lines**, `camelCase`, `PascalCase`, `snake_case`, `kebab-case`, **URL Encode / Decode**, and **JSON Minify**, alongside `Trim`, `UPPERCASE`, `lowercase`, and lossless **JSON Pretty**. Chain multiple transforms sequentially in the **Working-Copy Editor** with one-click **Reset**; large transforms run off the UI thread. *Note: line sorting uses a lightweight Unicode case-folded sort rather than full locale-specific collation.*
+- **Multilingual Windows OCR & Editor Re-Run.** Automatic OCR now prioritizes your SparkClip UI language, Windows display language, and English across installed Windows OCR packs with cross-script scoring. You can also choose any installed OCR language pack in the Editor and click **Recognize again** (with overwrite confirmation when you have edits). *Note: offline OCR uses Windows' built-in `Windows.Media.Ocr` engine and depends on the OS language packs installed on your system.*
+- **Timed Pause Recording.** Pause clipboard capture for **5m**, **15m**, **30m**, **1h**, or **Until I resume** from the More menu (`F10`) or system tray. Shows the local resume time (`HH:MM`), persists across restarts, and resumes automatically when the timer expires.
+- **Shortcut Dropdown & Safe Conflict Recovery.** Choose between `Win+V`, `Alt+V`, `Ctrl+Shift+V`, and ``Ctrl+` `` in **Settings → Shortcut**. Hotkey switches run asynchronously with automatic rollback and an actionable warning if another app already uses the shortcut.
 - **Move to top after use.** Choose which clips move to the top when you paste or copy them: **Off**, **Unpinned**, or **All**. New installs default to **Unpinned**. Upgrades default to **Off** to preserve your `1–9` quick-paste order.
-- **Ctrl + Backtick** is now an option under **Settings → Shortcut**. SparkClip warns you if Windows can't register the shortcut because another app is using it.
 
-### Languages & Search
+### Languages, Search & Storage
 - Search for emoji and symbols in all 30 languages at once. For example, `cat`, `кіт`, `kissa`, and `猫` all find the same emoji.
-- Polish emoji search accepts both `miłość` and `milosc`. Turkish and Azerbaijani searches match dotted and dotless I in both the picker and clipboard history. Older clips remain searchable while SparkClip rebuilds the search index in the background.
+- Polish emoji search accepts both `miłość` and `milosc`. Turkish and Azerbaijani searches match dotted and dotless I in both the picker and clipboard history (including custom snippet titles). Older clips remain searchable while SparkClip rebuilds the search index in the background.
+- Incremental SQLite schema migration to `v4` upgrades existing `v0.1.x` / `v0.1.4` databases cleanly without re-running completed migrations.
 - The tray menu, notifications, and PNG file type labels follow the app language. Counts use each language's plural rules.
 - The Inno Setup installer now supports 16 languages, with separate options for Brazilian and European Portuguese.
 - Contributors can add a language with one file in `locales/`. Automated checks flag missing translations and placeholders.
