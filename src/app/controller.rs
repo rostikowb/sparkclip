@@ -17,7 +17,7 @@ use crate::search::catalog::{find_glyph, GlyphGroup, GlyphItem, EMOJI_GROUPS, SY
 use crate::search::fuzzy::{match_score, normalize};
 use crate::search::query::parse_search_query;
 use crate::storage::classifier::{parse_css_color, ClipKind};
-use crate::storage::db::{ClipRecord, ClipSummary, Database};
+use crate::storage::db::{clamp_custom_title_draft, ClipRecord, ClipSummary, Database};
 use crate::storage::image_lifecycle::ImageLifecycle;
 use crate::storage::images::load_png_as_dib;
 use crate::transform::{apply_transform, is_valid_json, TransformKind};
@@ -275,7 +275,23 @@ pub fn filter_clip_summaries(
                     r.language.as_deref().unwrap_or("")
                 ),
             };
-            if let Some(score) = match_score(&hay, &parsed.free_text) {
+            let visible_title = r.visible_custom_title();
+            let title_score = visible_title.and_then(|t| match_score(t, &parsed.free_text));
+            let content_score = match_score(&hay, &parsed.free_text);
+            let combined_score = if title_score.is_none() && content_score.is_none() {
+                visible_title.and_then(|t| {
+                    let combined = format!("{t} {hay}");
+                    match_score(&combined, &parsed.free_text)
+                })
+            } else {
+                None
+            };
+            let best_score = title_score
+                .into_iter()
+                .chain(content_score)
+                .chain(combined_score)
+                .min();
+            if let Some(score) = best_score {
                 Some((score, order, r.clone()))
             } else if deep_hits.contains(&r.id) {
                 Some((2, order, r.clone()))
@@ -1425,6 +1441,7 @@ impl Controller {
                 clip_id: rec.id.to_string().into(),
                 real_index: idx as i32,
                 kind: rec.kind.as_str().into(),
+                custom_title: rec.visible_custom_title().unwrap_or("").into(),
                 title: title.into(),
                 url_path: url_path.into(),
                 meta: meta.into(),
@@ -1736,6 +1753,8 @@ impl Controller {
             hide_popup(h);
         }
         app.set_active_overlay(SharedString::default());
+        app.set_rename_clip_id(SharedString::default());
+        app.set_rename_draft(SharedString::default());
         let mut p = app.get_preview_data();
         p.full_image = Image::default();
         app.set_preview_data(p);
@@ -2364,6 +2383,113 @@ impl Controller {
         }
     }
 
+    pub fn preview_display_title(rec: &ClipRecord, lang: Language) -> SharedString {
+        if let Some(custom) = rec.visible_custom_title() {
+            return custom.into();
+        }
+        match rec.kind {
+            ClipKind::Image => lang.text().screenshot.into(),
+            ClipKind::Text => lang.text().preview_text.into(),
+            ClipKind::Code => lang.text().preview_code.into(),
+            ClipKind::Url => lang.text().preview_link.into(),
+            ClipKind::Color => lang.text().preview_color.into(),
+            ClipKind::File => format_file_title(rec, lang).into(),
+        }
+    }
+
+    pub fn open_rename_dialog_for_id(&mut self, app: &AppWindow, id: i64) {
+        let Some(rec) = self.load_full_record(id) else {
+            return;
+        };
+        if !rec.pinned {
+            return;
+        }
+        app.set_rename_clip_id(rec.id.to_string().into());
+        app.set_rename_draft(
+            rec.custom_title
+                .as_deref()
+                .map(clamp_custom_title_draft)
+                .unwrap_or_default()
+                .into(),
+        );
+        app.set_active_overlay("rename".into());
+        app.invoke_focus_rename_input();
+    }
+
+    pub fn save_rename_for_id(
+        &mut self,
+        app: &AppWindow,
+        id: i64,
+        draft: &str,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        let Some(existing) = self.load_full_record(id) else {
+            app.set_active_overlay(SharedString::default());
+            app.set_rename_clip_id(SharedString::default());
+            app.set_rename_draft(SharedString::default());
+            app.invoke_focus_search();
+            return;
+        };
+        if !existing.pinned {
+            app.set_active_overlay(SharedString::default());
+            app.set_rename_clip_id(SharedString::default());
+            app.set_rename_draft(SharedString::default());
+            app.invoke_focus_search();
+            return;
+        }
+        let had_title = existing.custom_title.is_some();
+        let save_res = self
+            .db
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)
+            .and_then(|d| d.set_custom_title(id, Some(draft)));
+
+        match save_res {
+            Ok(Some(saved_title)) => {
+                app.set_active_overlay(SharedString::default());
+                app.set_rename_clip_id(SharedString::default());
+                app.set_rename_draft(SharedString::default());
+                self.reload_from_db();
+                if app.get_page().as_str() == "preview" {
+                    if let Some(ref mut item) = self.preview_item
+                        && item.id == id
+                    {
+                        item.custom_title = saved_title.clone();
+                        let title = Self::preview_display_title(item, self.config.lang);
+                        let mut pd = app.get_preview_data();
+                        pd.title = title;
+                        app.set_preview_data(pd);
+                    }
+                } else {
+                    self.render_current_section(app);
+                    self.focus_clip_by_id(app, id);
+                }
+                if saved_title.is_some() {
+                    let msg = self.config.lang.text().snippet_renamed;
+                    self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
+                } else if had_title {
+                    let msg = self.config.lang.text().snippet_title_cleared;
+                    self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
+                }
+                app.invoke_focus_search();
+            }
+            Ok(None) => {
+                app.set_active_overlay(SharedString::default());
+                app.set_rename_clip_id(SharedString::default());
+                app.set_rename_draft(SharedString::default());
+                self.reload_from_db();
+                if app.get_page().as_str() == "list" {
+                    self.render_current_section(app);
+                }
+                app.invoke_focus_search();
+            }
+            Err(_) => {
+                let msg = self.config.lang.text().rename_failed;
+                self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+            }
+        }
+    }
+
     pub fn open_preview_for(&mut self, app: &AppWindow, rec: ClipRecord) {
         self.clear_editor_ocr_state(app);
         self.cancel_pending_transform(app);
@@ -2371,15 +2497,7 @@ impl Controller {
         let lang = self.config.lang;
         let now = Database::now_secs();
         let meta = format_clip_meta(&rec, now, lang);
-
-        let title: SharedString = match rec.kind {
-            ClipKind::Image => lang.text().screenshot.into(),
-            ClipKind::Text => lang.text().preview_text.into(),
-            ClipKind::Code => lang.text().preview_code.into(),
-            ClipKind::Url => lang.text().preview_link.into(),
-            ClipKind::Color => lang.text().preview_color.into(),
-            ClipKind::File => format_file_title(&rec, lang).into(),
-        };
+        let title = Self::preview_display_title(&rec, lang);
 
         let swatch = if rec.kind == ClipKind::Color {
             parse_css_color(rec.text_content.trim())
@@ -2406,6 +2524,7 @@ impl Controller {
 
         app.set_preview_data(PreviewData {
             id: rec.id as i32,
+            clip_id: rec.id.to_string().into(),
             kind: rec.kind.as_str().into(),
             title,
             meta: meta.into(),
@@ -2880,5 +2999,79 @@ mod tests {
         assert!(Controller::is_source_app_excluded("Notepad", &excluded));
         assert!(!Controller::is_source_app_excluded("Chrome", &excluded));
         assert!(!Controller::is_source_app_excluded("", &excluded));
+    }
+
+    #[test]
+    fn custom_title_search_matches_pinned_only_with_filters_and_unicode_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_dir = dir.path().join("img");
+        let db = Database::open(&dir.path().join("h.db"), &img_dir).unwrap();
+
+        let id_json = db
+            .insert_text(r#"{"region":"eu-central-1","replicas":3}"#, "Visual Studio Code")
+            .unwrap();
+        db.toggle_pin(id_json).unwrap();
+        db.set_custom_title(id_json, Some("🚀 Полум’я İnek Prod Config")).unwrap();
+
+        let id_unpinned = db
+            .insert_text("echo hello world", "WindowsTerminal")
+            .unwrap();
+        db.toggle_pin(id_unpinned).unwrap();
+        db.set_custom_title(id_unpinned, Some("SecretHiddenAlias")).unwrap();
+        // Unpin after renaming -> title stays in DB, MUST NOT match search while unpinned
+        db.toggle_pin(id_unpinned).unwrap();
+
+        let full = img_dir.join("img_arch.png");
+        let thumb = img_dir.join("img_arch_thumb.png");
+        std::fs::write(&full, b"png").unwrap();
+        std::fs::write(&thumb, b"thumb").unwrap();
+        let id_img = db
+            .insert_image("img_arch_hash", &full, &thumb, 1920, 1080, 2048, "SnippingTool")
+            .unwrap();
+        db.toggle_pin(id_img).unwrap();
+        db.set_custom_title(id_img, Some("Network Topology")).unwrap();
+
+        let summaries = db.list_summaries().unwrap();
+        let run = |only_pinned: bool, ui_filter: &str, q: &str| {
+            filter_clip_summaries(&summaries, only_pinned, ui_filter, q, |free| {
+                db.search_deep_ids(free).unwrap()
+            })
+        };
+
+        // 1. Matches pinned item by Unicode-normalized custom title (apostrophe + Turkish İ + emoji)
+        let res_unicode = run(false, "all", "полум'я inek");
+        assert_eq!(res_unicode.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_json]);
+
+        let res_emoji = run(true, "all", "🚀 prod");
+        assert_eq!(res_emoji.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_json]);
+
+        // 2. Matches both custom title AND content in a combined query
+        let res_combined = run(false, "all", "prod eu-central-1");
+        assert_eq!(res_combined.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_json]);
+
+        // 3. Compatible with Stage 2 structured filters (app:, type:, is:pinned, is:json)
+        let res_filtered = run(false, "all", r#"app:"Visual Studio Code" is:pinned is:json config"#);
+        assert_eq!(res_filtered.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_json]);
+
+        let res_img = run(false, "all", "type:image topology");
+        assert_eq!(res_img.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_img]);
+
+        // 4. Unpinned item NEVER matches its hidden custom_title in History search
+        let res_hidden = run(false, "all", "SecretHiddenAlias");
+        assert!(
+            res_hidden.is_empty(),
+            "Unpinned item must never match its hidden custom_title"
+        );
+        // Unpinned item still matches its normal content
+        let res_content = run(false, "all", "echo hello");
+        assert_eq!(res_content.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_unpinned]);
+
+        // 5. Re-pinning restores custom_title searchability without retyping
+        db.toggle_pin(id_unpinned).unwrap();
+        let summaries_repin = db.list_summaries().unwrap();
+        let res_restored = filter_clip_summaries(&summaries_repin, false, "all", "secrethiddenalias", |free| {
+            db.search_deep_ids(free).unwrap()
+        });
+        assert_eq!(res_restored.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_unpinned]);
     }
 }

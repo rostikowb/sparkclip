@@ -6,7 +6,7 @@ use crate::config::{AccentMode, Config, MaterialMode, PauseState, ThemeMode, Win
 use crate::diagnostics;
 use crate::i18n::Language;
 use crate::storage::classifier::ClipKind;
-use crate::storage::db::Database;
+use crate::storage::db::{clamp_custom_title_draft, count_custom_title_chars, Database};
 use crate::transform::TransformKind;
 use crate::updater::{download_and_launch_update, fetch_latest_release};
 use crate::win32::clipboard::{current_clipboard_seq, write_text};
@@ -570,10 +570,12 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
             };
             c.reload_from_db();
             if app.get_page().as_str() == "preview" {
+                let lang = c.config.lang;
+                let mut pd = app.get_preview_data();
                 if let Some(ref mut p) = c.preview_item {
                     p.pinned = pinned_now;
+                    pd.title = Controller::preview_display_title(p, lang);
                 }
-                let mut pd = app.get_preview_data();
                 pd.pinned = pinned_now;
                 app.set_preview_data(pd);
             } else {
@@ -1205,9 +1207,10 @@ fn register_context_menu_callbacks(
     transform_mailbox: TransformMailbox,
 ) {
     // Strictly ID-bound context menu actions: never narrow i64, never fall back to selected_index (R3-03).
-    let ctrl = Rc::clone(ctrl);
-    let weak = app.as_weak();
-    app.on_context_action(move |clip_id_raw, action| {
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_context_action(move |clip_id_raw, action| {
         let Some(app) = weak.upgrade() else { return };
         let Some(id) = parse_context_clip_id(clip_id_raw.as_str()) else {
             return;
@@ -1261,6 +1264,8 @@ fn register_context_menu_callbacks(
             };
             c.show_notice(&app, msg, false, false, app.as_weak(), &ctrl);
             app.invoke_focus_search();
+        } else if act == "rename" {
+            ctrl.borrow_mut().open_rename_dialog_for_id(&app, id);
         } else if act == "delete" {
             let mut c = ctrl.borrow_mut();
             if c.delete_clip_for_undo(id).is_some() {
@@ -1285,7 +1290,53 @@ fn register_context_menu_callbacks(
                 );
             }
         }
-    });
+        });
+    }
+
+    // Shared Unicode character counter for the Rename dialog (exact same rule as Rust clamping)
+    app.on_count_rename_chars(|draft| count_custom_title_chars(draft.as_str()) as i32);
+
+    // Open Rename dialog via F2 (strictly ID-bound & pinned-only)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_open_rename_dialog(move |clip_id_raw| {
+            let Some(app) = weak.upgrade() else { return };
+            let Some(id) = parse_context_clip_id(clip_id_raw.as_str()) else {
+                return;
+            };
+            ctrl.borrow_mut().open_rename_dialog_for_id(&app, id);
+        });
+    }
+
+    // Live 64-character Unicode clamping while typing/pasting in RenameSnippetOverlay
+    {
+        let weak = app.as_weak();
+        app.on_rename_draft_edited(move |raw| {
+            let Some(app) = weak.upgrade() else { return };
+            let clamped = clamp_custom_title_draft(raw.as_str());
+            if clamped != raw.as_str() {
+                app.set_rename_draft(clamped.into());
+            }
+        });
+    }
+
+    // Save or clear custom title from RenameSnippetOverlay
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_save_rename(move |clip_id_raw, draft| {
+            let Some(app) = weak.upgrade() else { return };
+            let Some(id) = parse_context_clip_id(clip_id_raw.as_str()) else {
+                app.set_active_overlay(SharedString::default());
+                app.set_rename_clip_id(SharedString::default());
+                app.invoke_focus_search();
+                return;
+            };
+            ctrl.borrow_mut()
+                .save_rename_for_id(&app, id, draft.as_str(), &ctrl);
+        });
+    }
 }
 
 fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) {

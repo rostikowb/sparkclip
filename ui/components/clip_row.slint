@@ -115,12 +115,22 @@ export component ClipRow inherits Rectangle {
             }
         }
 
-        // Content column (Title + Facts)
+        // Content column (Optional Custom Title + Content Preview + Facts)
         VerticalLayout {
             horizontal-stretch: 1;
             min-width: 0px;
             alignment: center;
-            spacing: 4px;
+            spacing: item.custom-title != "" ? 3px : 4px;
+
+            // Custom snippet title (shown prominently only for pinned items with a custom name)
+            if item.custom-title != "": Text {
+                text: item.custom-title;
+                font-family: Theme.ui-font;
+                font-size: Theme.body;
+                font-weight: Theme.semibold;
+                color: Theme.primary;
+                overflow: elide;
+            }
 
             // URL row splits host (primary) + path (secondary)
             if item.kind == "url": HorizontalLayout {
@@ -128,17 +138,17 @@ export component ClipRow inherits Rectangle {
                 Text {
                     text: item.title;
                     font-family: Theme.ui-font;
-                    font-size: Theme.body;
+                    font-size: item.custom-title != "" ? 13px : Theme.body;
                     font-weight: Theme.medium;
-                    color: Theme.primary;
+                    color: item.custom-title != "" ? Theme.secondary : Theme.primary;
                     overflow: elide;
                 }
                 if item.url-path != "": Text {
                     text: item.url-path;
                     font-family: Theme.ui-font;
-                    font-size: Theme.body;
+                    font-size: item.custom-title != "" ? 13px : Theme.body;
                     font-weight: Theme.regular;
-                    color: Theme.secondary;
+                    color: item.custom-title != "" ? Theme.muted : Theme.secondary;
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
@@ -146,7 +156,7 @@ export component ClipRow inherits Rectangle {
 
             // Text row supports up to 2 lines cleanly pinned at the top without vertical-center clipping
             if item.kind == "text": Rectangle {
-                height: min(40px, text-title.preferred-height);
+                height: min(item.custom-title != "" ? 34px : 40px, text-title.preferred-height);
                 clip: true;
                 text-title := Text {
                     x: 0px;
@@ -156,9 +166,9 @@ export component ClipRow inherits Rectangle {
                     vertical-alignment: top;
                     text: item.title;
                     font-family: Theme.ui-font;
-                    font-size: Theme.body;
-                    font-weight: Theme.medium;
-                    color: Theme.primary;
+                    font-size: item.custom-title != "" ? 13px : Theme.body;
+                    font-weight: item.custom-title != "" ? Theme.regular : Theme.medium;
+                    color: item.custom-title != "" ? Theme.secondary : Theme.primary;
                     wrap: word-wrap;
                     overflow: elide;
                 }
@@ -168,9 +178,9 @@ export component ClipRow inherits Rectangle {
             if item.kind == "code" || item.kind == "color": Text {
                 text: item.title;
                 font-family: Theme.mono-font;
-                font-size: item.kind == "color" ? 15px : Theme.code;
-                font-weight: Theme.medium;
-                color: Theme.primary;
+                font-size: item.custom-title != "" ? 12.5px : (item.kind == "color" ? 15px : Theme.code);
+                font-weight: item.custom-title != "" ? Theme.regular : Theme.medium;
+                color: item.custom-title != "" ? Theme.secondary : Theme.primary;
                 overflow: elide;
             }
 
@@ -178,9 +188,9 @@ export component ClipRow inherits Rectangle {
             if item.kind == "image" || item.kind == "file": Text {
                 text: item.title;
                 font-family: Theme.ui-font;
-                font-size: Theme.body;
-                font-weight: Theme.medium;
-                color: Theme.primary;
+                font-size: item.custom-title != "" ? 13px : Theme.body;
+                font-weight: item.custom-title != "" ? Theme.regular : Theme.medium;
+                color: item.custom-title != "" ? Theme.secondary : Theme.primary;
                 overflow: elide;
             }
 

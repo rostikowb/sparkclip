@@ -3,10 +3,18 @@ use crate::storage::classifier::{split_url, ClipKind};
 use crate::storage::db::{ClipRecord, ClipSummary};
 
 pub fn summary_row_height(rec: &ClipSummary) -> f32 {
-    match rec.kind {
-        ClipKind::Text => 84.0,
-        ClipKind::Image => 80.0,
-        _ => 64.0,
+    if rec.visible_custom_title().is_some() {
+        match rec.kind {
+            ClipKind::Text => 100.0,
+            ClipKind::Image => 84.0,
+            _ => 82.0,
+        }
+    } else {
+        match rec.kind {
+            ClipKind::Text => 84.0,
+            ClipKind::Image => 80.0,
+            _ => 64.0,
+        }
     }
 }
 
@@ -245,5 +253,41 @@ mod tests {
             source_meta("{age}", Some("{source}"), "just now", Language::EN),
             "{age} · {source} · just now"
         );
+    }
+
+    #[test]
+    fn summary_row_height_grows_only_for_pinned_items_with_custom_title() {
+        let base = |kind: ClipKind, pinned: bool, custom_title: Option<&str>| ClipSummary {
+            id: 1,
+            kind,
+            preview_text: "hello".into(),
+            text_chars: 5,
+            line_count: 1,
+            source_app: "App".into(),
+            language: None,
+            thumb_path: None,
+            image_width: 0,
+            image_height: 0,
+            byte_size: 5,
+            file_dir: None,
+            files: Vec::new(),
+            pinned,
+            is_json: false,
+            custom_title: custom_title.map(String::from),
+            updated_at: 100,
+        };
+
+        assert_eq!(summary_row_height(&base(ClipKind::Text, false, None)), 84.0);
+        assert_eq!(summary_row_height(&base(ClipKind::Text, false, Some("Hidden"))), 84.0);
+        assert_eq!(summary_row_height(&base(ClipKind::Text, true, Some("Named"))), 100.0);
+
+        assert_eq!(summary_row_height(&base(ClipKind::Image, false, Some("Hidden"))), 80.0);
+        assert_eq!(summary_row_height(&base(ClipKind::Image, true, Some("Named"))), 84.0);
+
+        for kind in [ClipKind::Code, ClipKind::Url, ClipKind::Color, ClipKind::File] {
+            assert_eq!(summary_row_height(&base(kind, false, Some("Hidden"))), 64.0);
+            assert_eq!(summary_row_height(&base(kind, true, None)), 64.0);
+            assert_eq!(summary_row_height(&base(kind, true, Some("Named"))), 82.0);
+        }
     }
 }

@@ -6,7 +6,7 @@ import { ClipRow } from "components/clip_row.slint";
 import { PickerView } from "components/picker_view.slint";
 import { PreviewView, EditorView } from "components/preview_view.slint";
 import { SettingsView, ExcludedAppsView, ShortcutsView, UpdateView } from "components/settings_view.slint";
-import { FilterMenuOverlay, MoreMenuOverlay, ItemContextMenuOverlay, ConfirmClearOverlay, TransformMenuOverlay, OcrLanguageMenuOverlay, ConfirmOcrOverwriteOverlay } from "components/overlays.slint";
+import { FilterMenuOverlay, MoreMenuOverlay, ItemContextMenuOverlay, ConfirmClearOverlay, TransformMenuOverlay, OcrLanguageMenuOverlay, ConfirmOcrOverwriteOverlay, RenameSnippetOverlay } from "components/overlays.slint";
 import { SmoothScroll } from "components/smooth_scroll.slint";
 
 export { Theme, I18n, LanguageOption, ClipRowData, CategoryTabData, GlyphRowData, PreviewData, OcrLanguageOption }
@@ -184,8 +184,10 @@ export component AppWindow inherits Window {
         if root.active-overlay == "transform-menu"
             || root.active-overlay == "ocr-lang-menu"
             || root.active-overlay == "confirm-ocr-overwrite"
+            || root.active-overlay == "rename"
         {
             root.active-overlay = "";
+            root.rename-clip-id = "";
         }
     }
     in property <bool> pref-startup: false;
@@ -215,7 +217,9 @@ export component AppWindow inherits Window {
     in property <bool> has-crash-log: false;
 
     // Overlays & Toasts
-    in-out property <string> active-overlay: ""; // "" | filter | more | context | confirm-clear
+    in-out property <string> active-overlay: ""; // "" | filter | more | context | confirm-clear | rename
+    in-out property <string> rename-clip-id: "";
+    in-out property <string> rename-draft: "";
     in-out property <length> context-x: 100px;
     in-out property <length> context-y: 120px;
     in-out property <bool> notice-visible: false;
@@ -295,6 +299,10 @@ export component AppWindow inherits Window {
     callback open-item-url(int);
     callback transform-clip(int, string, bool); // (idx, kind, paste_directly)
     callback context-action(string, string); // (clip_id_i64_str, action)
+    pure callback count-rename-chars(string) -> int;
+    callback open-rename-dialog(string); // clip_id_i64_str
+    callback rename-draft-edited(string);
+    callback save-rename(string, string); // (clip_id_i64_str, draft)
     callback toggle-check-updates();
     callback check-updates-now();
     callback open-update-view();
@@ -311,6 +319,10 @@ export component AppWindow inherits Window {
         } else {
             root-focus.focus();
         }
+    }
+
+    public function focus-rename-input() {
+        rename-overlay.focus-input();
     }
 
     public function scroll-clip-into-view(y-top: length, row-h: length) {
@@ -339,6 +351,7 @@ export component AppWindow inherits Window {
                 if root.active-overlay != "" {
                     root.active-overlay = "";
                     root.context-clip-id = "";
+                    root.rename-clip-id = "";
                     root.focus-search();
                 } else if root.hotkey-picker-open {
                     root.hotkey-picker-open = false;
@@ -357,9 +370,20 @@ export component AppWindow inherits Window {
 
             // While modal dialog or popup menu is open, ignore background hotkeys
             if root.active-overlay != "" {
+                if root.active-overlay == "rename" {
+                    if ev.text == Key.Return {
+                        root.save-rename(root.rename-clip-id, root.rename-draft);
+                        return accept;
+                    }
+                    if ev.text == Key.Tab || ev.text == Key.Backtab {
+                        return accept;
+                    }
+                    return reject;
+                }
                 if ev.text == Key.F10 {
                     root.active-overlay = "";
                     root.context-clip-id = "";
+                    root.focus-search();
                     return accept;
                 }
                 return reject;
@@ -395,6 +419,10 @@ export component AppWindow inherits Window {
                 }
                 if ev.modifiers.control && (ev.text == "p" || ev.text == "P") {
                     root.toggle-pin-clip(root.selected-index);
+                    return accept;
+                }
+                if ev.text == Key.F2 && !ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.shift && !ev.modifiers.meta && root.preview-data.pinned && root.preview-data.clip-id != "" {
+                    root.open-rename-dialog(root.preview-data.clip-id);
                     return accept;
                 }
                 if ev.modifiers.control && (ev.text == "c" || ev.text == "C") {
@@ -485,6 +513,12 @@ export component AppWindow inherits Window {
                 if root.clips.length > 0 {
                     root.toggle-pin-clip(root.selected-index);
                 }
+                return accept;
+            }
+
+            // F2 Rename (pinned items only)
+            if ev.text == Key.F2 && !ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.shift && !ev.modifiers.meta && !root.is-picker && root.clips-total-count > 0 && root.selected-clip-pinned && root.selected-clip-id != "" {
+                root.open-rename-dialog(root.selected-clip-id);
                 return accept;
             }
 
@@ -1510,6 +1544,12 @@ export component AppWindow inherits Window {
                     root.context-clip-id = "";
                     root.context-action(cid, "toggle-pin");
                 }
+                rename-item => {
+                    let cid = root.context-clip-id;
+                    root.active-overlay = "";
+                    root.context-clip-id = "";
+                    root.context-action(cid, "rename");
+                }
                 delete-item => {
                     let cid = root.context-clip-id;
                     root.active-overlay = "";
@@ -1569,6 +1609,24 @@ export component AppWindow inherits Window {
                 confirm => {
                     root.active-overlay = "";
                     root.rerun-ocr(true);
+                }
+            }
+
+            rename-overlay := RenameSnippetOverlay {
+                visible: root.active-overlay == "rename" && root.rename-clip-id != "";
+                draft <=> root.rename-draft;
+                char-count: root.count-rename-chars(root.rename-draft);
+                max-chars: 64;
+                draft-edited(text) => {
+                    root.rename-draft-edited(text);
+                }
+                cancel => {
+                    root.active-overlay = "";
+                    root.rename-clip-id = "";
+                    root.focus-search();
+                }
+                save => {
+                    root.save-rename(root.rename-clip-id, root.rename-draft);
                 }
             }
         }

@@ -260,6 +260,7 @@ mod tests {
             files: Vec::new(),
             pinned,
             is_json,
+            custom_title: None,
             updated_at: 100,
         }
     }

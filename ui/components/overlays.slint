@@ -1,7 +1,7 @@
 import { Theme } from "../theme.slint";
 import { I18n } from "../i18n.slint";
 import { OcrLanguageOption } from "../models.slint";
-import { ControlButton } from "common.slint";
+import { ControlButton, IconButton } from "common.slint";
 import { SmoothScroll } from "smooth_scroll.slint";
 
 component MenuRow inherits Rectangle {
@@ -325,6 +325,7 @@ export component ItemContextMenuOverlay inherits Rectangle {
     callback transform(string);
     callback copy();
     callback toggle-pin();
+    callback rename-item();
     callback delete-item();
     callback dismiss();
 
@@ -478,6 +479,12 @@ export component ItemContextMenuOverlay inherits Rectangle {
                 shortcut: "Ctrl+P";
                 checked: is-pinned;
                 clicked => { root.toggle-pin(); }
+            }
+            if is-pinned: MenuRow {
+                icon: @image-url("../../assets/icons/edit.svg");
+                label: I18n.rename;
+                shortcut: "F2";
+                clicked => { root.rename-item(); }
             }
             MenuRow {
                 icon: @image-url("../../assets/icons/trash.svg");
@@ -831,6 +838,156 @@ export component ConfirmOcrOverwriteOverlay inherits Rectangle {
                     text: I18n.ocr-overwrite-confirm;
                     primary: true;
                     clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}
+
+export component RenameSnippetOverlay inherits Rectangle {
+    in-out property <string> draft: "";
+    in property <int> char-count: 0;
+    in property <int> max-chars: 64;
+    callback draft-edited(string);
+    callback cancel();
+    callback save();
+
+    public function focus-input() {
+        rename-input.focus();
+        rename-input.select-all();
+    }
+
+    width: 100%;
+    height: 100%;
+    background: #070b1480;
+
+    TouchArea {
+        enabled: root.visible;
+        clicked => { root.cancel(); }
+    }
+
+    Rectangle {
+        width: 348px;
+        height: dlg-box.preferred-height + 40px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-window;
+        border-width: Theme.hairline;
+        border-color: Theme.rim;
+        background: Theme.surface-raised;
+        drop-shadow-blur: 28px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #00000060;
+
+        TouchArea {
+            enabled: root.visible;
+        }
+
+        dlg-box := VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+
+            Text {
+                text: I18n.rename-snippet-title;
+                font-family: Theme.ui-font;
+                font-size: 17px;
+                font-weight: Theme.semibold;
+                color: Theme.primary;
+            }
+
+            Text {
+                text: I18n.rename-snippet-hint;
+                font-family: Theme.ui-font;
+                font-size: 13px;
+                color: Theme.secondary;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                height: 36px;
+                border-radius: Theme.radius-control;
+                border-width: rename-input.has-focus ? 1.5px : Theme.hairline;
+                border-color: rename-input.has-focus ? Theme.accent : Theme.border;
+                background: Theme.surface-inset;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    spacing: 4px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 100%;
+
+                        if root.draft == "": Text {
+                            width: 100%;
+                            height: 100%;
+                            text: I18n.rename-placeholder;
+                            font-family: Theme.ui-font;
+                            font-size: 13.5px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        rename-input := TextInput {
+                            width: 100%;
+                            height: 100%;
+                            enabled: root.visible;
+                            vertical-alignment: center;
+                            font-family: Theme.ui-font;
+                            font-size: 13.5px;
+                            color: Theme.primary;
+                            selection-background-color: Theme.accent;
+                            selection-foreground-color: Theme.on-accent;
+                            single-line: true;
+                            text <=> root.draft;
+                            edited => {
+                                root.draft-edited(self.text);
+                            }
+                            accepted => {
+                                root.save();
+                            }
+                        }
+                    }
+
+                    if root.draft != "": IconButton {
+                        y: (parent.height - self.height) / 2;
+                        width: 24px;
+                        height: 24px;
+                        icon: @image-url("../../assets/icons/close.svg");
+                        icon-size: 14px;
+                        clicked => {
+                            root.draft = "";
+                            root.draft-edited("");
+                            rename-input.focus();
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                Text {
+                    text: root.char-count + " / " + root.max-chars;
+                    font-family: Theme.mono-font;
+                    font-size: 11.5px;
+                    color: root.char-count >= root.max-chars ? Theme.warning : Theme.muted;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                ControlButton {
+                    horizontal-stretch: 1;
+                    text: I18n.cancel;
+                    clicked => { root.cancel(); }
+                }
+                ControlButton {
+                    horizontal-stretch: 1;
+                    text: I18n.save;
+                    primary: true;
+                    clicked => { root.save(); }
                 }
             }
         }

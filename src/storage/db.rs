@@ -8,6 +8,61 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const CUSTOM_TITLE_MAX_CHARS: usize = 64;
+
+/// Counts Unicode scalar values (`char`s) consistently across the Rename dialog
+/// counter, live draft clamping, and SQLite normalization.
+pub fn count_custom_title_chars(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn sanitize_custom_title_single_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Clamps an interactive Rename dialog draft to `CUSTOM_TITLE_MAX_CHARS` Unicode
+/// scalar values while keeping spaces typed by the user intact.
+pub fn clamp_custom_title_draft(raw: &str) -> String {
+    let single = sanitize_custom_title_single_line(raw);
+    if count_custom_title_chars(&single) <= CUSTOM_TITLE_MAX_CHARS {
+        return single;
+    }
+    single.chars().take(CUSTOM_TITLE_MAX_CHARS).collect()
+}
+
+/// Normalizes a submitted custom title for SQLite storage using the exact same
+/// Unicode character limit as the Rename dialog counter and draft clamping.
+/// Returns `None` when empty or whitespace-only (clearing the title).
+pub fn normalize_custom_title(raw: &str) -> Option<String> {
+    let single = sanitize_custom_title_single_line(raw);
+    let trimmed = single.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clamped: String = trimmed.chars().take(CUSTOM_TITLE_MAX_CHARS).collect();
+    let final_trimmed = clamped.trim_end();
+    if final_trimmed.is_empty() {
+        None
+    } else {
+        Some(final_trimmed.to_string())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ClipSummary {
     pub id: i64,
@@ -25,10 +80,19 @@ pub struct ClipSummary {
     pub files: Vec<String>,
     pub pinned: bool,
     pub is_json: bool,
+    pub custom_title: Option<String>,
     pub updated_at: i64,
 }
 
 impl ClipSummary {
+    pub fn visible_custom_title(&self) -> Option<&str> {
+        if self.pinned {
+            self.custom_title.as_deref().filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    }
+
     pub fn plain_preview(&self) -> String {
         if self.kind == ClipKind::File {
             let dir = self.file_dir.as_deref().unwrap_or("");
@@ -61,11 +125,20 @@ pub struct ClipRecord {
     pub file_dir: Option<String>,
     pub files: Vec<String>,
     pub pinned: bool,
+    pub custom_title: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 impl ClipRecord {
+    pub fn visible_custom_title(&self) -> Option<&str> {
+        if self.pinned {
+            self.custom_title.as_deref().filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    }
+
     /// Returns the original full file paths stored in `text_content`, preserving files copied
     /// from multiple different directories (e.g., Windows Explorer Search results) without
     /// stripping trailing spaces or Unicode whitespace (e.g., U+00A0).
@@ -141,6 +214,7 @@ impl Database {
                 pinned INTEGER NOT NULL DEFAULT 0,
                 is_json INTEGER NOT NULL DEFAULT 0,
                 search_norm TEXT NOT NULL DEFAULT '',
+                custom_title TEXT,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -160,17 +234,22 @@ impl Database {
                 [],
             )?;
         }
-        const CURRENT_SCHEMA_VERSION: i32 = 3;
+        const CURRENT_SCHEMA_VERSION: i32 = 4;
         let prev_version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if prev_version < CURRENT_SCHEMA_VERSION {
-            // v0.2.0 updated fuzzy::normalize() to fold Turkish/Azerbaijani İ (U+0307) and ı -> i.
-            // Reset stale pre-v0.2.0 search_norm values atomically so read-only search works
-            // immediately and the background migration worker re-populates them in batches.
             let tx = conn.unchecked_transaction()?;
-            tx.execute(
-                "UPDATE clips SET search_norm = '' WHERE search_norm != ''",
-                [],
-            )?;
+            if prev_version < 3 {
+                // v0.2.0 updated fuzzy::normalize() to fold Turkish/Azerbaijani İ (U+0307) and ı -> i.
+                // Reset stale pre-v0.2.0 search_norm values atomically so read-only search works
+                // immediately and the background migration worker re-populates them in batches.
+                tx.execute(
+                    "UPDATE clips SET search_norm = '' WHERE search_norm != ''",
+                    [],
+                )?;
+            }
+            if prev_version < 4 && !Self::table_has_column(&tx, "custom_title")? {
+                tx.execute("ALTER TABLE clips ADD COLUMN custom_title TEXT", [])?;
+            }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -362,7 +441,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id, content_hash, kind, text_content, source_app, language,
                     image_path, thumb_path, image_width, image_height, byte_size,
-                    file_dir, files_list, pinned, created_at, updated_at
+                    file_dir, files_list, pinned, custom_title, created_at, updated_at
              FROM clips
              ORDER BY updated_at DESC, id DESC",
         )?;
@@ -377,7 +456,7 @@ impl Database {
                          ELSE (length(text_content) - length(replace(text_content, char(10), '')) + 1)
                     END,
                     source_app, language, thumb_path, image_width, image_height,
-                    byte_size, file_dir, files_list, pinned, is_json, updated_at
+                    byte_size, file_dir, files_list, pinned, is_json, custom_title, updated_at
              FROM clips
              ORDER BY updated_at DESC, id DESC",
         )?;
@@ -483,12 +562,32 @@ impl Database {
             .query_row(
                 "SELECT id, content_hash, kind, text_content, source_app, language,
                         image_path, thumb_path, image_width, image_height, byte_size,
-                        file_dir, files_list, pinned, created_at, updated_at
+                        file_dir, files_list, pinned, custom_title, created_at, updated_at
                  FROM clips WHERE id = ?1",
                 params![id],
                 Self::map_row,
             )
             .optional()
+    }
+
+    /// Sets or clears `custom_title` on a pinned clip.
+    /// Returns `Ok(Some(normalized))` when a pinned row was updated, or `Ok(None)` if
+    /// the clip does not exist or is not pinned.
+    pub fn set_custom_title(
+        &self,
+        id: i64,
+        raw_title: Option<&str>,
+    ) -> rusqlite::Result<Option<Option<String>>> {
+        let normalized = raw_title.and_then(normalize_custom_title);
+        let changed = self.conn.execute(
+            "UPDATE clips SET custom_title = ?1 WHERE id = ?2 AND pinned != 0",
+            params![normalized, id],
+        )?;
+        if changed > 0 {
+            Ok(Some(normalized))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Toggles pin WITHOUT changing updated_at so history order and shortcuts 1-9 stay stable.
@@ -544,6 +643,10 @@ impl Database {
         } else {
             String::new()
         };
+        let custom_title = rec
+            .custom_title
+            .as_deref()
+            .and_then(normalize_custom_title);
         // Avoid `INSERT OR REPLACE`, which would silently overwrite an unrelated ID or
         // discard fresher `updated_at`/`source_app` if the user re-copied the same content
         // during the 5-second Undo window (R4-06).
@@ -551,10 +654,11 @@ impl Database {
             "INSERT INTO clips
              (id, content_hash, kind, text_content, source_app, language,
               image_path, thumb_path, image_width, image_height, byte_size,
-              file_dir, files_list, pinned, is_json, search_norm, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+              file_dir, files_list, pinned, is_json, search_norm, custom_title, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(content_hash) DO UPDATE SET
                 pinned = CASE WHEN clips.pinned != 0 OR excluded.pinned != 0 THEN 1 ELSE 0 END,
+                custom_title = COALESCE(NULLIF(clips.custom_title, ''), NULLIF(excluded.custom_title, '')),
                 created_at = MIN(clips.created_at, excluded.created_at),
                 updated_at = MAX(clips.updated_at, excluded.updated_at),
                 source_app = CASE WHEN clips.source_app != '' THEN clips.source_app ELSE excluded.source_app END,
@@ -577,6 +681,7 @@ impl Database {
                 if rec.pinned { 1 } else { 0 },
                 is_json,
                 search_norm,
+                custom_title,
                 rec.created_at,
                 rec.updated_at,
             ],
@@ -817,7 +922,8 @@ impl Database {
             files,
             pinned: row.get::<_, i64>(13)? != 0,
             is_json: row.get::<_, i64>(14)? != 0,
-            updated_at: row.get(15)?,
+            custom_title: row.get::<_, Option<String>>(15)?.filter(|s| !s.is_empty()),
+            updated_at: row.get(16)?,
         })
     }
 
@@ -843,8 +949,9 @@ impl Database {
             file_dir: row.get(11)?,
             files,
             pinned: row.get::<_, i64>(13)? != 0,
-            created_at: row.get(14)?,
-            updated_at: row.get(15)?,
+            custom_title: row.get::<_, Option<String>>(14)?.filter(|s| !s.is_empty()),
+            created_at: row.get(15)?,
+            updated_at: row.get(16)?,
         })
     }
 }
@@ -1001,6 +1108,7 @@ mod tests {
                     + s.language.as_deref().map_or(0, str::len)
                     + s.thumb_path.as_deref().map_or(0, str::len)
                     + s.file_dir.as_deref().map_or(0, str::len)
+                    + s.custom_title.as_deref().map_or(0, str::len)
                     + s.files.iter().map(String::len).sum::<usize>()
             })
             .sum();
@@ -1376,13 +1484,14 @@ mod tests {
             .unwrap();
         }
 
-        // Opening with v0.2.0 invalidates stale v0.1.4 search_norm & bumps user_version to 3
+        // Opening with v0.2.0 invalidates stale v0.1.4 search_norm & bumps user_version to 4
         let db = Database::open(&db_path, &img_dir).unwrap();
         let ver: i32 = db
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
+        assert!(Database::table_has_column(&db.conn, "custom_title").unwrap());
         assert!(db.has_pending_search_norm_backfill().unwrap());
 
         // Immediate deep search works before backfill finishes
@@ -1394,5 +1503,339 @@ mod tests {
         assert!(!db.has_pending_search_norm_backfill().unwrap());
         assert_eq!(db.search_deep_ids("inek").unwrap().len(), 1);
         assert_eq!(db.search_deep_ids("ışık").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrates_v1_v2_v3_to_v4_and_reopens_v4_without_remigrating() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_dir = dir.path().join("img");
+
+        // 1. v1 -> v4 (no search_norm, no custom_title, user_version = 1)
+        {
+            let db_path = dir.path().join("v1.db");
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE clips (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        content_hash TEXT NOT NULL UNIQUE,
+                        kind TEXT NOT NULL,
+                        text_content TEXT NOT NULL DEFAULT '',
+                        source_app TEXT NOT NULL DEFAULT '',
+                        language TEXT,
+                        image_path TEXT,
+                        thumb_path TEXT,
+                        image_width INTEGER NOT NULL DEFAULT 0,
+                        image_height INTEGER NOT NULL DEFAULT 0,
+                        byte_size INTEGER NOT NULL DEFAULT 0,
+                        file_dir TEXT,
+                        files_list TEXT,
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        is_json INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    PRAGMA user_version = 1;",
+                )
+                .unwrap();
+                let long_txt = format!("{} İnek_V1", "word ".repeat(140));
+                conn.execute(
+                    "INSERT INTO clips (content_hash, kind, text_content, source_app, byte_size, pinned, created_at, updated_at)
+                     VALUES ('h_v1', 'text', ?1, 'Notepad', ?2, 1, 100, 100)",
+                    params![long_txt, long_txt.len() as i64],
+                )
+                .unwrap();
+            }
+            let db = Database::open(&db_path, &img_dir).unwrap();
+            let ver: i32 = db.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            assert_eq!(ver, 4);
+            assert!(Database::table_has_column(&db.conn, "search_norm").unwrap());
+            assert!(Database::table_has_column(&db.conn, "custom_title").unwrap());
+            assert!(db.has_pending_search_norm_backfill().unwrap());
+            let rows = db.list_summaries().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].custom_title, None);
+            assert!(db.set_custom_title(rows[0].id, Some("V1 Renamed")).unwrap().is_some());
+            assert_eq!(
+                db.get_by_id(rows[0].id).unwrap().unwrap().custom_title.as_deref(),
+                Some("V1 Renamed")
+            );
+        }
+
+        // 2. Public v0.1.4 (v2) -> v4 (resets stale search_norm AND adds custom_title)
+        {
+            let db_path = dir.path().join("v2.db");
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE clips (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        content_hash TEXT NOT NULL UNIQUE,
+                        kind TEXT NOT NULL,
+                        text_content TEXT NOT NULL DEFAULT '',
+                        source_app TEXT NOT NULL DEFAULT '',
+                        language TEXT,
+                        image_path TEXT,
+                        thumb_path TEXT,
+                        image_width INTEGER NOT NULL DEFAULT 0,
+                        image_height INTEGER NOT NULL DEFAULT 0,
+                        byte_size INTEGER NOT NULL DEFAULT 0,
+                        file_dir TEXT,
+                        files_list TEXT,
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        is_json INTEGER NOT NULL DEFAULT 0,
+                        search_norm TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    PRAGMA user_version = 2;",
+                )
+                .unwrap();
+                let long_txt = format!("{} İnek_V2", "word ".repeat(140));
+                conn.execute(
+                    "INSERT INTO clips (content_hash, kind, text_content, source_app, byte_size, pinned, search_norm, created_at, updated_at)
+                     VALUES ('h_v2', 'text', ?1, 'Notepad', ?2, 1, 'stale_v2_norm', 100, 100)",
+                    params![long_txt, long_txt.len() as i64],
+                )
+                .unwrap();
+            }
+            let db = Database::open(&db_path, &img_dir).unwrap();
+            let ver: i32 = db.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            assert_eq!(ver, 4);
+            assert!(Database::table_has_column(&db.conn, "custom_title").unwrap());
+            let norm: String = db
+                .conn
+                .query_row("SELECT search_norm FROM clips WHERE content_hash = 'h_v2'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(norm, "", "v2 -> v4 must reset stale pre-v3 search_norm");
+            assert!(db.has_pending_search_norm_backfill().unwrap());
+        }
+
+        // 3. Dev v3 -> v4 (adds custom_title WITHOUT resetting already-v3 search_norm!)
+        let v4_path = dir.path().join("v3_to_v4.db");
+        {
+            let conn = Connection::open(&v4_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content_hash TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    text_content TEXT NOT NULL DEFAULT '',
+                    source_app TEXT NOT NULL DEFAULT '',
+                    language TEXT,
+                    image_path TEXT,
+                    thumb_path TEXT,
+                    image_width INTEGER NOT NULL DEFAULT 0,
+                    image_height INTEGER NOT NULL DEFAULT 0,
+                    byte_size INTEGER NOT NULL DEFAULT 0,
+                    file_dir TEXT,
+                    files_list TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    is_json INTEGER NOT NULL DEFAULT 0,
+                    search_norm TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                PRAGMA user_version = 3;",
+            )
+            .unwrap();
+            let long_txt = format!("{} v3_body", "word ".repeat(140));
+            conn.execute(
+                "INSERT INTO clips (content_hash, kind, text_content, source_app, byte_size, pinned, search_norm, created_at, updated_at)
+                 VALUES ('h_v3', 'text', ?1, 'Notepad', ?2, 1, 'preserved_v3_search_norm', 100, 100)",
+                params![long_txt, long_txt.len() as i64],
+            )
+            .unwrap();
+        }
+        let schema_ver_after_v4: i32;
+        {
+            let db = Database::open(&v4_path, &img_dir).unwrap();
+            let ver: i32 = db.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            assert_eq!(ver, 4);
+            assert!(Database::table_has_column(&db.conn, "custom_title").unwrap());
+            let norm: String = db
+                .conn
+                .query_row("SELECT search_norm FROM clips WHERE content_hash = 'h_v3'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                norm, "preserved_v3_search_norm",
+                "v3 -> v4 must NOT re-run the pre-v3 search_norm reset"
+            );
+            assert!(!db.has_pending_search_norm_backfill().unwrap());
+            let row_id = db.list_summaries().unwrap()[0].id;
+            db.set_custom_title(row_id, Some("Kept across reopen")).unwrap();
+            schema_ver_after_v4 = db
+                .conn
+                .pragma_query_value(None, "schema_version", |r| r.get(0))
+                .unwrap();
+        }
+
+        // 4. Re-opening an already-v4 database performs NO repeated migration
+        {
+            let db = Database::open(&v4_path, &img_dir).unwrap();
+            let ver: i32 = db.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            let schema_ver_reopen: i32 = db
+                .conn
+                .pragma_query_value(None, "schema_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 4);
+            assert_eq!(
+                schema_ver_reopen, schema_ver_after_v4,
+                "Reopening a v4 database must not alter schema or re-run migrations"
+            );
+            let norm: String = db
+                .conn
+                .query_row("SELECT search_norm FROM clips WHERE content_hash = 'h_v3'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(norm, "preserved_v3_search_norm");
+            let summary = &db.list_summaries().unwrap()[0];
+            assert_eq!(summary.custom_title.as_deref(), Some("Kept across reopen"));
+        }
+    }
+
+    #[test]
+    fn custom_title_unicode_counting_clamping_and_normalization_are_consistent() {
+        assert_eq!(count_custom_title_chars(""), 0);
+        assert_eq!(count_custom_title_chars("🔥"), 1);
+        assert_eq!(count_custom_title_chars("Привіт 🚀"), 8);
+
+        // Exactly 64 emojis: preserved in both draft clamp and storage normalization
+        let emoji_64 = "🔥".repeat(CUSTOM_TITLE_MAX_CHARS);
+        assert_eq!(count_custom_title_chars(&emoji_64), CUSTOM_TITLE_MAX_CHARS);
+        assert_eq!(clamp_custom_title_draft(&emoji_64), emoji_64);
+        assert_eq!(normalize_custom_title(&emoji_64), Some(emoji_64.clone()));
+
+        // 65 emojis: clamped identically to 64 Unicode scalar values
+        let emoji_65 = format!("{emoji_64}🚀");
+        assert_eq!(count_custom_title_chars(&emoji_65), CUSTOM_TITLE_MAX_CHARS + 1);
+        let draft_clamped = clamp_custom_title_draft(&emoji_65);
+        assert_eq!(count_custom_title_chars(&draft_clamped), CUSTOM_TITLE_MAX_CHARS);
+        assert_eq!(draft_clamped, emoji_64);
+        let norm_clamped = normalize_custom_title(&emoji_65).unwrap();
+        assert_eq!(count_custom_title_chars(&norm_clamped), CUSTOM_TITLE_MAX_CHARS);
+        assert_eq!(norm_clamped, draft_clamped);
+
+        // Empty / whitespace-only clears the title
+        assert_eq!(normalize_custom_title(""), None);
+        assert_eq!(normalize_custom_title("   \t\r\n  "), None);
+
+        // Newlines and tabs normalize to single spaces; draft preserves trailing space while typing
+        assert_eq!(clamp_custom_title_draft("Prod\r\nDeploy "), "Prod Deploy ");
+        assert_eq!(
+            normalize_custom_title("  Prod\r\nDeploy\t🚀  "),
+            Some("Prod Deploy 🚀".to_string())
+        );
+    }
+
+    #[test]
+    fn custom_title_lifecycle_covers_all_kinds_unpin_recopy_undo_merge_and_move_to_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_dir = dir.path().join("img");
+        let db = Database::open(&dir.path().join("h.db"), &img_dir).unwrap();
+
+        let id_text = db.insert_text("Hello world body", "Notepad").unwrap();
+        let id_code = db.insert_text("fn deploy() { println!(\"ok\"); }", "VS Code").unwrap();
+        let id_url = db.insert_text("https://sparkclip.dev/docs", "Chrome").unwrap();
+        let id_color = db.insert_text("#87C6FF", "Figma").unwrap();
+        let full = img_dir.join("img_pin.png");
+        let thumb = img_dir.join("img_pin_thumb.png");
+        fs::write(&full, b"png").unwrap();
+        fs::write(&thumb, b"thumb").unwrap();
+        let id_img = db
+            .insert_image("img_pin_hash", &full, &thumb, 800, 600, 1024, "SnippingTool")
+            .unwrap();
+        let id_file = db
+            .insert_files(&[r"C:\Work\spec.pdf".to_string()], "Explorer")
+            .unwrap();
+
+        // Unpinned clip cannot be renamed
+        assert_eq!(db.set_custom_title(id_text, Some("Blocked")).unwrap(), None);
+        assert_eq!(db.get_by_id(id_text).unwrap().unwrap().custom_title, None);
+
+        // Pin and name all 6 clip kinds
+        for (id, label) in [
+            (id_text, "Greeting Note"),
+            (id_code, "Deploy Rust Fn"),
+            (id_url, "SparkClip Docs"),
+            (id_color, "Brand Accent"),
+            (id_img, "Architecture Diagram"),
+            (id_file, "Release Spec PDF"),
+        ] {
+            assert!(db.toggle_pin(id).unwrap());
+            assert_eq!(
+                db.set_custom_title(id, Some(label)).unwrap(),
+                Some(Some(label.to_string()))
+            );
+            let rec = db.get_by_id(id).unwrap().unwrap();
+            assert_eq!(rec.visible_custom_title(), Some(label));
+            // Original content is NEVER replaced by custom title
+            assert_ne!(rec.plain_text(), label);
+        }
+
+        // Unpin keeps custom_title in SQLite, hides it from visible_custom_title, re-pin restores it
+        assert!(!db.toggle_pin(id_text).unwrap());
+        let unpinned_rec = db.get_by_id(id_text).unwrap().unwrap();
+        assert_eq!(unpinned_rec.custom_title.as_deref(), Some("Greeting Note"));
+        assert_eq!(unpinned_rec.visible_custom_title(), None);
+        assert!(db.toggle_pin(id_text).unwrap());
+        assert_eq!(
+            db.get_by_id(id_text).unwrap().unwrap().visible_custom_title(),
+            Some("Greeting Note")
+        );
+
+        // Re-copying identical content deduplicates by content_hash and preserves custom_title
+        let dup_text = db.insert_text("Hello world body", "Chrome").unwrap();
+        assert_eq!(dup_text, id_text);
+        assert_eq!(
+            db.get_by_id(id_text).unwrap().unwrap().custom_title.as_deref(),
+            Some("Greeting Note")
+        );
+        let dup_img = db
+            .insert_image("img_pin_hash", &full, &thumb, 800, 600, 1024, "Edge")
+            .unwrap();
+        assert_eq!(dup_img, id_img);
+        assert_eq!(
+            db.get_by_id(id_img).unwrap().unwrap().custom_title.as_deref(),
+            Some("Architecture Diagram")
+        );
+        let dup_file = db
+            .insert_files(&[r"C:\Work\spec.pdf".to_string()], "Explorer")
+            .unwrap();
+        assert_eq!(dup_file, id_file);
+        assert_eq!(
+            db.get_by_id(id_file).unwrap().unwrap().custom_title.as_deref(),
+            Some("Release Spec PDF")
+        );
+
+        // Move to top after use (touch_updated_at) preserves custom_title
+        db.touch_updated_at(id_code).unwrap();
+        assert_eq!(
+            db.get_by_id(id_code).unwrap().unwrap().custom_title.as_deref(),
+            Some("Deploy Rust Fn")
+        );
+
+        // Delete + direct Undo preserves custom_title
+        let deleted_url = db.delete_by_id(id_url).unwrap().unwrap();
+        assert_eq!(deleted_url.custom_title.as_deref(), Some("SparkClip Docs"));
+        let restored_url_id = db.restore_record(&deleted_url).unwrap();
+        assert_eq!(restored_url_id, id_url);
+        let restored_url = db.get_by_id(restored_url_id).unwrap().unwrap();
+        assert!(restored_url.pinned);
+        assert_eq!(restored_url.custom_title.as_deref(), Some("SparkClip Docs"));
+
+        // Delete + re-copy identical content + Undo merge preserves custom_title via COALESCE
+        let deleted_color = db.delete_by_id(id_color).unwrap().unwrap();
+        let recopied_color_id = db.insert_text("#87C6FF", "Edge").unwrap();
+        assert_ne!(recopied_color_id, id_color);
+        assert_eq!(db.get_by_id(recopied_color_id).unwrap().unwrap().custom_title, None);
+        let merged_id = db.restore_record(&deleted_color).unwrap();
+        assert_eq!(merged_id, recopied_color_id);
+        let merged = db.get_by_id(merged_id).unwrap().unwrap();
+        assert!(merged.pinned);
+        assert_eq!(merged.custom_title.as_deref(), Some("Brand Accent"));
+
+        // Clearing custom title with whitespace removes it
+        assert_eq!(db.set_custom_title(id_text, Some("   ")).unwrap(), Some(None));
+        assert_eq!(db.get_by_id(id_text).unwrap().unwrap().custom_title, None);
     }
 }

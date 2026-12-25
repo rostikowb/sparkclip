@@ -220,6 +220,7 @@ mod tests {
             file_dir: None,
             files: Vec::new(),
             pinned: false,
+            custom_title: None,
             created_at: 0,
             updated_at: 0,
         };
