@@ -583,6 +583,7 @@ export component EditorView inherits VerticalLayout {
     in property <bool> transform-busy: false;
     in property <bool> ocr-active: false;
     in property <bool> ocr-busy: false;
+    in property <bool> overlay-open: false;
     in property <string> ocr-lang-label: "";
     callback back();
     callback paste-edited(string);
@@ -685,6 +686,7 @@ export component EditorView inherits VerticalLayout {
             height: parent.height - 16px;
             text <=> root.text;
             enabled: !root.transform-busy;
+            read-only: root.overlay-open;
             font-size: is-code ? 14px : 15px;
             wrap: word-wrap;
             edited(t) => { root.text-edited(t); }

@@ -374,10 +374,10 @@ export component AppWindow inherits Window {
             // keystrokes from leaking into underlying inputs (e.g. Editor TextEdit or search box).
             if root.active-overlay != "" {
                 if root.active-overlay == "rename" {
+                    if ev.text == Key.Return && ev.repeat {
+                        return accept;
+                    }
                     if ev.text == Key.Return && !ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta {
-                        if ev.repeat {
-                            return accept;
-                        }
                         if !rename-overlay.input-focused {
                             root.save-rename(root.rename-clip-id, root.rename-draft);
                             return accept;
@@ -405,8 +405,10 @@ export component AppWindow inherits Window {
 
             // Editor shortcuts
             if root.page == "editor" {
-                if ev.modifiers.control && ev.text == Key.Return && !ev.repeat && !root.transform-busy && !root.ocr-busy {
-                    root.paste-edited(root.editor-text);
+                if ev.modifiers.control && ev.text == Key.Return {
+                    if !ev.repeat && !root.transform-busy && !root.ocr-busy {
+                        root.paste-edited(root.editor-text);
+                    }
                     return accept;
                 }
                 return reject;
@@ -1325,6 +1327,7 @@ export component AppWindow inherits Window {
                 transform-busy: root.transform-busy;
                 ocr-active: root.editor-ocr-active;
                 ocr-busy: root.ocr-busy;
+                overlay-open: root.active-overlay != "";
                 ocr-lang-label: root.editor-ocr-lang-label;
                 back => { root.go-back(); }
                 paste-edited(t) => { root.paste-edited(t); }
@@ -1333,10 +1336,12 @@ export component AppWindow inherits Window {
                 transform(k) => { root.transform-editor(k); }
                 open-transform-menu => {
                     root.active-overlay = root.active-overlay == "transform-menu" ? "" : "transform-menu";
+                    if root.active-overlay != "" { root.focus-search(); }
                 }
                 reset-editor => { root.reset-editor(); }
                 open-ocr-lang-menu => {
                     root.active-overlay = root.active-overlay == "ocr-lang-menu" ? "" : "ocr-lang-menu";
+                    if root.active-overlay != "" { root.focus-search(); }
                 }
                 rerun-ocr => { root.rerun-ocr(false); }
             }

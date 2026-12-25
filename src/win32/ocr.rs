@@ -391,6 +391,14 @@ pub fn score_ocr_readability(text: &str) -> i64 {
                 && is_ocr_digit(base_chars[i + 1])
             {
                 // Allow decimal and thousands separators between digits (e.g. "19,99", "1,234.56").
+            } else if matches!(
+                c,
+                '$' | '€' | '£' | '¥' | '₴' | '₩' | '₹' | '₺' | '₽' | '%' | '+'
+            ) && ((i == 0 && base_chars.get(1).is_some_and(|&n| is_ocr_digit(n)))
+                || (i + 1 == base_chars.len() && i > 0 && is_ocr_digit(base_chars[i - 1])))
+            {
+                // Allow currency/percent/sign affixes directly adjacent to numeric tokens
+                // (e.g. "$19.99", "19,99€", "15.5%", "+12.50") without relaxing non-numeric garble.
             } else {
                 internal_bad += 1;
             }
@@ -799,11 +807,18 @@ mod tests {
     fn readability_allows_decimal_and_thousands_separators_between_digits() {
         assert!(score_ocr_readability("Total 19,99") > score_ocr_readability("I"));
         assert!(score_ocr_readability("Total 19,99") > 50);
+        assert!(score_ocr_readability("Total $19.99") > score_ocr_readability("I"));
+        assert!(score_ocr_readability("Total $19.99") > 50);
+        assert!(score_ocr_readability("Total 19,99€") > score_ocr_readability("I"));
+        assert!(score_ocr_readability("Price: €12,50") > score_ocr_readability("I"));
+        assert!(score_ocr_readability("Discount 15.5%") > score_ocr_readability("I"));
         assert!(score_ocr_readability("Price: 12.50") > score_ocr_readability("I"));
         assert!(score_ocr_readability("1,234.56") > score_ocr_readability("I"));
         assert!(score_ocr_readability("19,99") > score_ocr_readability("I"));
-        // Malformed double-dot / mixed alpha-digit garble remains penalized
+        // Malformed double-dot / standalone currency junk / mixed alpha-digit garble remains penalized
         assert!(score_ocr_readability("19..99") < 0);
+        assert!(score_ocr_readability("$abc") < 0);
+        assert!(score_ocr_readability("$$$") < 0);
         assert!(score_ocr_readability("40M)'") < 0);
     }
 

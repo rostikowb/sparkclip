@@ -425,6 +425,7 @@ pub enum ServiceEvent {
         req_id: u64,
         hotkey: String,
         committed: bool,
+        active_hotkey: Option<String>,
     },
     MainHotkeyAborted {
         req_id: u64,
@@ -496,7 +497,6 @@ impl MainHotkeyManager {
         }
     }
 
-    #[cfg(test)]
     pub fn active_spec(&self) -> Option<&str> {
         self.active.as_ref().map(|(s, _)| s.as_str())
     }
@@ -1342,10 +1342,12 @@ fn process_pending_hotkey_commands() {
                     let committed =
                         st.main_mgr
                             .commit(&mut st.backend, req_id, st.emoji_needs_hook);
+                    let active_hotkey = st.main_mgr.active_spec().map(str::to_string);
                     emit(ServiceEvent::MainHotkeyCommitted {
                         req_id,
                         hotkey,
                         committed,
+                        active_hotkey,
                     });
                 }
                 HotkeyCommand::AbortMain {

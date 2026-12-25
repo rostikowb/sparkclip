@@ -402,46 +402,74 @@ pub struct PendingHotkeyTx {
 pub enum MainCommitResolution {
     Ignored,
     ConfirmedActive,
-    FailedCommit { hotkey: String, was_pending: bool },
+    FailedCommit {
+        hotkey: String,
+        rollback_to: Option<String>,
+        active_hotkey: Option<String>,
+        was_pending: bool,
+    },
 }
 
 /// Pure transition for `HotkeyUiEvent::MainCommitted` so commit confirmation, commit
-/// failure, and late commit arrivals after timeout are deterministically verified.
+/// failure (with rollback target + true Win32 active hotkey), stale `req_id` filtering,
+/// and late commit arrivals after timeout are deterministically verified.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_main_commit_event(
     pending_tx: &mut Option<PendingHotkeyTx>,
     main_hotkey_active: &mut bool,
     configured_hotkey: &str,
+    latest_req_id: u64,
     req_id: u64,
     hotkey: &str,
     committed: bool,
+    active_hotkey: Option<&str>,
 ) -> MainCommitResolution {
     if pending_tx
         .as_ref()
         .is_some_and(|tx| tx.req_id == req_id && tx.phase == HotkeyTxPhase::Committing)
     {
-        *pending_tx = None;
-        *main_hotkey_active = committed;
+        let tx = pending_tx.take().unwrap();
         if committed {
+            *main_hotkey_active = true;
             MainCommitResolution::ConfirmedActive
         } else {
+            *main_hotkey_active = active_hotkey == Some(tx.previous.as_str());
             MainCommitResolution::FailedCommit {
                 hotkey: hotkey.to_string(),
+                rollback_to: Some(tx.previous),
+                active_hotkey: active_hotkey.map(str::to_string),
                 was_pending: true,
             }
         }
-    } else if pending_tx.is_none() && configured_hotkey == hotkey {
-        *main_hotkey_active = committed;
+    } else if pending_tx.is_none() && req_id == latest_req_id && configured_hotkey == hotkey {
         if committed {
+            *main_hotkey_active = true;
             MainCommitResolution::ConfirmedActive
-        } else {
+        } else if *main_hotkey_active {
+            *main_hotkey_active = active_hotkey == Some(configured_hotkey);
             MainCommitResolution::FailedCommit {
                 hotkey: hotkey.to_string(),
+                rollback_to: None,
+                active_hotkey: active_hotkey.map(str::to_string),
                 was_pending: false,
             }
+        } else {
+            MainCommitResolution::Ignored
         }
     } else {
         MainCommitResolution::Ignored
     }
+}
+
+/// Late `MainAborted` notifications after a timeout are only applied if no newer hotkey
+/// transaction has superseded `req_id`.
+pub fn should_apply_late_main_abort(
+    pending_tx_is_none: bool,
+    req_id: u64,
+    latest_req_id: u64,
+    restore_failed: bool,
+) -> bool {
+    pending_tx_is_none && req_id == latest_req_id && restore_failed
 }
 
 pub struct Controller {
@@ -917,14 +945,17 @@ impl Controller {
                 req_id,
                 hotkey,
                 committed,
+                active_hotkey,
             } => {
                 let resolution = apply_main_commit_event(
                     &mut self.pending_hotkey_tx,
                     &mut self.main_hotkey_active,
                     &self.config.hotkey,
+                    self.hotkey_tx_seq,
                     req_id,
                     &hotkey,
                     committed,
+                    active_hotkey.as_deref(),
                 );
                 match resolution {
                     MainCommitResolution::Ignored => {}
@@ -935,12 +966,28 @@ impl Controller {
                     }
                     MainCommitResolution::FailedCommit {
                         hotkey,
+                        rollback_to,
+                        active_hotkey,
                         was_pending,
                     } => {
                         if was_pending {
                             self.hotkey_timeout_timer.stop();
                             app.set_hotkey_busy(false);
                         }
+                        if let Some(prev) = rollback_to
+                            && self.config.hotkey != prev
+                        {
+                            let mut rolled = self.config.clone();
+                            rolled.hotkey = prev;
+                            if Config::is_safe_mode() {
+                                rolled.needs_privacy_confirmation = true;
+                            }
+                            if rolled.save_explicit().is_ok() {
+                                self.config = rolled;
+                            }
+                        }
+                        self.main_hotkey_active =
+                            active_hotkey.as_deref() == Some(self.config.hotkey.as_str());
                         self.sync_settings_props_light(app);
                         let msg = format_hotkey_error(
                             self.config.lang,
@@ -981,8 +1028,14 @@ impl Controller {
                         ),
                     };
                     self.show_notice(app, &msg, true, false, app.as_weak(), ctrl_rc);
-                } else if restore_result.is_err() {
-                    // Never silently drop a late restore failure after a timeout.
+                } else if should_apply_late_main_abort(
+                    self.pending_hotkey_tx.is_none(),
+                    req_id,
+                    self.hotkey_tx_seq,
+                    restore_result.is_err(),
+                ) {
+                    // Never silently drop a late restore failure for the latest timed-out tx,
+                    // while strictly ignoring stale aborts superseded by a newer transaction.
                     self.main_hotkey_active = false;
                     let msg = crate::i18n::format(
                         self.config.lang.text().hotkey_save_restore_failed,
@@ -2078,6 +2131,7 @@ impl Controller {
         plain: bool,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
+        self.cancel_pending_transform(app);
         if plain && rec.kind == ClipKind::Image {
             let msg = self.config.lang.text().image_no_text_version;
             self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
@@ -2177,6 +2231,7 @@ impl Controller {
         text: &str,
         ctrl_rc: &Rc<RefCell<Controller>>,
     ) {
+        self.cancel_pending_transform(app);
         let my_paste_seq = self.next_paste_seq();
         let prev = self.prev_hwnd;
         match write_text(text) {
@@ -3460,12 +3515,22 @@ mod tests {
             phase: HotkeyTxPhase::Committing,
         });
         let mut active = false;
-        let res = apply_main_commit_event(&mut pending, &mut active, "Alt+V", 4, "Alt+V", true);
+        let res = apply_main_commit_event(
+            &mut pending,
+            &mut active,
+            "Alt+V",
+            4,
+            4,
+            "Alt+V",
+            true,
+            Some("Alt+V"),
+        );
         assert_eq!(res, MainCommitResolution::ConfirmedActive);
         assert!(pending.is_none());
         assert!(active);
 
-        // 2. Win32 commit returns false -> must mark main_hotkey_active = false and report failure
+        // 2. Win32 commit returns false while previous is still active -> requests rollback to
+        //    previous and preserves true active status for previous
         let mut pending2 = Some(PendingHotkeyTx {
             req_id: 5,
             target: "Ctrl+`".into(),
@@ -3473,16 +3538,56 @@ mod tests {
             phase: HotkeyTxPhase::Committing,
         });
         let mut active2 = true;
-        let res2 = apply_main_commit_event(&mut pending2, &mut active2, "Ctrl+`", 5, "Ctrl+`", false);
+        let res2 = apply_main_commit_event(
+            &mut pending2,
+            &mut active2,
+            "Ctrl+`",
+            5,
+            5,
+            "Ctrl+`",
+            false,
+            Some("Alt+V"),
+        );
         assert_eq!(
             res2,
             MainCommitResolution::FailedCommit {
                 hotkey: "Ctrl+`".into(),
+                rollback_to: Some("Alt+V".into()),
+                active_hotkey: Some("Alt+V".into()),
                 was_pending: true,
             }
         );
         assert!(pending2.is_none());
-        assert!(!active2);
+        assert!(active2);
+
+        // 2b. Win32 commit returns false with no active hotkey on Win32 -> active becomes false
+        let mut pending2b = Some(PendingHotkeyTx {
+            req_id: 6,
+            target: "Ctrl+`".into(),
+            previous: "Alt+V".into(),
+            phase: HotkeyTxPhase::Committing,
+        });
+        let mut active2b = true;
+        let res2b = apply_main_commit_event(
+            &mut pending2b,
+            &mut active2b,
+            "Ctrl+`",
+            6,
+            6,
+            "Ctrl+`",
+            false,
+            None,
+        );
+        assert_eq!(
+            res2b,
+            MainCommitResolution::FailedCommit {
+                hotkey: "Ctrl+`".into(),
+                rollback_to: Some("Alt+V".into()),
+                active_hotkey: None,
+                was_pending: true,
+            }
+        );
+        assert!(!active2b);
 
         // 3. Mismatched req_id while another tx is pending -> ignored
         let mut pending3 = Some(PendingHotkeyTx {
@@ -3493,20 +3598,63 @@ mod tests {
         });
         let mut active3 = true;
         assert_eq!(
-            apply_main_commit_event(&mut pending3, &mut active3, "Win+V", 5, "Ctrl+`", false),
+            apply_main_commit_event(
+                &mut pending3,
+                &mut active3,
+                "Win+V",
+                9,
+                5,
+                "Ctrl+`",
+                false,
+                Some("Win+V"),
+            ),
             MainCommitResolution::Ignored
         );
         assert!(pending3.is_some());
         assert!(active3);
 
-        // 4. Late commit arriving after timeout for the saved hotkey updates active honestly
+        // 4. Late commit arriving after timeout for the LATEST req_id updates active honestly
         let mut pending4 = None;
         let mut active4 = false;
         assert_eq!(
-            apply_main_commit_event(&mut pending4, &mut active4, "Ctrl+`", 5, "Ctrl+`", true),
+            apply_main_commit_event(
+                &mut pending4,
+                &mut active4,
+                "Ctrl+`",
+                5,
+                5,
+                "Ctrl+`",
+                true,
+                Some("Ctrl+`"),
+            ),
             MainCommitResolution::ConfirmedActive
         );
         assert!(active4);
+
+        // 5. Stale req_id=5 MainCommitted(false) arriving AFTER newer req_id=6 already succeeded
+        //    MUST be ignored and never clobber active=true!
+        let mut pending5 = None;
+        let mut active5 = true;
+        assert_eq!(
+            apply_main_commit_event(
+                &mut pending5,
+                &mut active5,
+                "Ctrl+`",
+                6,
+                5,
+                "Ctrl+`",
+                false,
+                Some("Alt+V"),
+            ),
+            MainCommitResolution::Ignored
+        );
+        assert!(active5);
+
+        // 6. Late MainAborted after timeout only applies when no newer tx superseded req_id
+        assert!(should_apply_late_main_abort(true, 5, 5, true));
+        assert!(!should_apply_late_main_abort(true, 5, 6, true));
+        assert!(!should_apply_late_main_abort(false, 6, 6, true));
+        assert!(!should_apply_late_main_abort(true, 5, 5, false));
     }
 
     #[test]
@@ -3625,6 +3773,219 @@ mod tests {
         assert!(
             !cleaned.contains("Ctrl+ in Settings"),
             "Cleaned CHANGELOG must not have stripped backtick leaving broken 'Ctrl+'"
+        );
+    }
+
+    #[test]
+    fn slint_ui_keyboard_guards_block_enter_repeat_and_modal_textedit_leak() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
+        use slint::{LogicalPosition, PhysicalSize, PlatformError};
+        use std::cell::Cell;
+
+        struct HeadlessPlatform {
+            window: Rc<MinimalSoftwareWindow>,
+        }
+
+        impl Platform for HeadlessPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(self.window.clone())
+            }
+        }
+
+        let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        win.set_size(PhysicalSize::new(440, 580));
+        slint::platform::set_platform(Box::new(HeadlessPlatform {
+            window: win.clone(),
+        }))
+        .expect("install headless Slint platform");
+
+        let app = AppWindow::new().expect("instantiate real AppWindow");
+        app.show().expect("show headless AppWindow");
+        app.set_clips(ModelRc::new(VecModel::from(vec![ClipRowData {
+            clip_id: "1".into(),
+            real_index: 0,
+            kind: "text".into(),
+            custom_title: "Old Title".into(),
+            title: "original body".into(),
+            meta: "VS Code".into(),
+            pinned: true,
+            row_height: 60.0,
+            ..Default::default()
+        }])));
+        app.set_clips_total_count(1);
+        app.set_selected_index(0);
+
+        let save_count = Rc::new(Cell::new(0usize));
+        let paste_count = Rc::new(Cell::new(0usize));
+        let paste_edited_count = Rc::new(Cell::new(0usize));
+        {
+            let weak = app.as_weak();
+            let saves = Rc::clone(&save_count);
+            app.on_save_rename(move |_id, _draft| {
+                saves.set(saves.get() + 1);
+                if let Some(a) = weak.upgrade() {
+                    a.set_active_overlay(SharedString::default());
+                    a.set_rename_clip_id(SharedString::default());
+                    a.set_rename_draft(SharedString::default());
+                    a.invoke_focus_search();
+                }
+            });
+        }
+        {
+            let pastes = Rc::clone(&paste_count);
+            app.on_paste_clip(move |_idx, _plain| {
+                pastes.set(pastes.get() + 1);
+            });
+        }
+        {
+            let pe = Rc::clone(&paste_edited_count);
+            app.on_paste_edited(move |_text| {
+                pe.set(pe.get() + 1);
+            });
+        }
+
+        // === UI #3: Holding Enter after Rename save MUST NOT paste on List or Preview ===
+        for page in ["list", "preview"] {
+            save_count.set(0);
+            paste_count.set(0);
+            app.set_page(page.into());
+            slint::platform::update_timers_and_animations();
+            app.invoke_focus_search();
+            win.draw_if_needed(|_| {});
+            app.set_rename_clip_id("1".into());
+            app.set_rename_draft("Updated Title".into());
+            app.set_active_overlay("rename".into());
+            app.invoke_focus_rename_input();
+            win.draw_if_needed(|_| {});
+
+            // Initial Enter saves rename and closes overlay
+            win.dispatch_event(WindowEvent::KeyPressed {
+                text: Key::Return.into(),
+            });
+            assert_eq!(save_count.get(), 1, "Initial Enter must save rename on {page}");
+            assert_eq!(app.get_active_overlay().as_str(), "");
+            assert_eq!(paste_count.get(), 0, "Initial Enter must not paste on {page}");
+
+            // Auto-repeated Enter while still holding the key MUST NOT trigger paste
+            for _ in 0..3 {
+                win.dispatch_event(WindowEvent::KeyPressRepeated {
+                    text: Key::Return.into(),
+                });
+            }
+            assert_eq!(
+                paste_count.get(),
+                0,
+                "Key auto-repeat after Rename save must NEVER paste on {page}"
+            );
+            win.dispatch_event(WindowEvent::KeyReleased {
+                text: Key::Return.into(),
+            });
+
+            // A subsequent deliberate Enter press MUST paste normally
+            win.dispatch_event(WindowEvent::KeyPressed {
+                text: Key::Return.into(),
+            });
+            win.dispatch_event(WindowEvent::KeyReleased {
+                text: Key::Return.into(),
+            });
+            assert_eq!(
+                paste_count.get(),
+                1,
+                "Fresh Enter press after release must paste normally on {page}"
+            );
+        }
+
+        // === UI #4: Modal OCR overwrite confirmation MUST NOT leak keyboard input to TextEdit ===
+        app.set_page("editor".into());
+        slint::platform::update_timers_and_animations();
+        app.set_editor_ocr_active(true);
+        app.set_editor_text("Edited OCR text".into());
+        app.set_active_overlay(SharedString::default());
+        win.draw_if_needed(|_| {});
+
+        // Click inside Editor TextEdit and type "!" to prove TextEdit genuinely has focus
+        let editor_pos = LogicalPosition::new(150.0, 220.0);
+        win.dispatch_event(WindowEvent::PointerPressed {
+            position: editor_pos,
+            button: PointerEventButton::Left,
+        });
+        win.dispatch_event(WindowEvent::PointerReleased {
+            position: editor_pos,
+            button: PointerEventButton::Left,
+        });
+        win.dispatch_event(WindowEvent::KeyPressed { text: "!".into() });
+        win.dispatch_event(WindowEvent::KeyReleased { text: "!".into() });
+        let before_modal = app.get_editor_text().to_string();
+        assert!(
+            before_modal.contains('!'),
+            "Sanity check: Editor TextEdit must accept typing when no modal is open (got {before_modal:?})"
+        );
+
+        // Open confirm-ocr-overwrite modal (even BEFORE calling focus_search, test leak protection!)
+        app.set_active_overlay("confirm-ocr-overwrite".into());
+        win.draw_if_needed(|_| {});
+
+        for key in [
+            SharedString::from(Key::Delete),
+            SharedString::from(Key::Backspace),
+            SharedString::from("x"),
+            SharedString::from("y"),
+            SharedString::from(Key::Return),
+            SharedString::from(Key::F10),
+        ] {
+            win.dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+            win.dispatch_event(WindowEvent::KeyReleased { text: key });
+        }
+        assert_eq!(
+            app.get_editor_text().as_str(),
+            before_modal,
+            "Delete/Backspace/typing/Enter/F10 while confirm-ocr-overwrite is open MUST NOT leak into TextEdit"
+        );
+        assert_eq!(
+            app.get_active_overlay().as_str(),
+            "confirm-ocr-overwrite",
+            "F10 and other keys MUST NOT dismiss confirm-ocr-overwrite"
+        );
+
+        // Escape dismisses modal without modifying TextEdit
+        win.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Escape.into(),
+        });
+        win.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Escape.into(),
+        });
+        assert_eq!(app.get_active_overlay().as_str(), "");
+        assert_eq!(app.get_editor_text().as_str(), before_modal);
+
+        // Ctrl+Enter auto-repeat or busy MUST NOT paste again or leak a newline into TextEdit
+        win.dispatch_event(WindowEvent::PointerPressed {
+            position: editor_pos,
+            button: PointerEventButton::Left,
+        });
+        win.dispatch_event(WindowEvent::PointerReleased {
+            position: editor_pos,
+            button: PointerEventButton::Left,
+        });
+        app.set_transform_busy(false);
+        app.set_ocr_busy(false);
+        win.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Control.into(),
+        });
+        win.dispatch_event(WindowEvent::KeyPressRepeated {
+            text: Key::Return.into(),
+        });
+        win.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Return.into(),
+        });
+        win.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Control.into(),
+        });
+        assert_eq!(paste_edited_count.get(), 0);
+        assert_eq!(
+            app.get_editor_text().as_str(),
+            before_modal,
+            "Repeated Ctrl+Enter must never leak a newline into Editor TextEdit"
         );
     }
 }

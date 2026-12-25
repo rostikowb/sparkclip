@@ -62,6 +62,7 @@ pub enum HotkeyUiEvent {
         req_id: u64,
         hotkey: String,
         committed: bool,
+        active_hotkey: Option<String>,
     },
     MainAborted {
         req_id: u64,
@@ -529,12 +530,14 @@ fn spawn_ui_bridge(
                                 req_id,
                                 hotkey,
                                 committed,
+                                active_hotkey,
                             } => {
                                 if let Ok(mut q) = hk_box.lock() {
                                     q.push_back(HotkeyUiEvent::MainCommitted {
                                         req_id,
                                         hotkey,
                                         committed,
+                                        active_hotkey,
                                     });
                                 }
                                 app.invoke_section_changed("__hotkey_event".into());

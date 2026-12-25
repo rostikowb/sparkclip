@@ -606,10 +606,10 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
             };
             let Some(id) = id_opt else { return };
             if c.delete_clip_for_undo(id).is_some() {
+                c.cancel_pending_transform(&app);
                 c.reload_from_db();
                 if app.get_page().as_str() == "preview" {
                     c.clear_editor_ocr_state(&app);
-                    c.cancel_pending_transform(&app);
                     c.preview_item = None;
                     app.set_page("list".into());
                 }
@@ -833,6 +833,7 @@ fn register_preview_editor_and_tools_callbacks(
         app.on_copy_edited(move |text| {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
+            c.cancel_pending_transform(&app);
             let _ = c.next_paste_seq();
             let ok = write_text(text.as_str()).is_written();
             let msg = if ok {
@@ -893,6 +894,7 @@ fn register_preview_editor_and_tools_callbacks(
                     c.cancel_pending_transform(&app);
                     c.clear_editor_ocr_state(&app);
                     app.set_page("preview".into());
+                    app.invoke_focus_search();
                 }
                 "excluded" | "update" => {
                     ctrl.borrow().sync_settings_props(&app);
@@ -1276,6 +1278,7 @@ fn register_context_menu_callbacks(
         } else if act == "delete" {
             let mut c = ctrl.borrow_mut();
             if c.delete_clip_for_undo(id).is_some() {
+                c.cancel_pending_transform(&app);
                 c.reload_from_db();
                 c.render_current_section(&app);
                 let msg = c.config.lang.text().item_deleted;
