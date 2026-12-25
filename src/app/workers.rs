@@ -8,6 +8,7 @@ use crate::storage::images::{
 };
 use crate::updater::ReleaseInfo;
 use crate::win32::clipboard::{read_clipboard, ClipboardPayload};
+use crate::win32::ocr::OcrRunOutput;
 use crate::win32::service::{
     current_capture_epoch, current_history_gen, current_privacy_gen, is_recording_paused,
     start_background_service, HotkeyError, PauseChangeSource, ServiceEvent, ServiceHandle,
@@ -96,7 +97,18 @@ pub struct TransformUiResult {
     pub output: Option<String>,
 }
 
-pub type OcrMailbox = Arc<Mutex<VecDeque<(u64, Result<String, String>, String)>>>;
+#[derive(Debug, Clone)]
+pub struct OcrUiResult {
+    pub req_seq: u64,
+    pub clip_id: i64,
+    pub image_path: PathBuf,
+    pub src_app: String,
+    pub requested_lang: String,
+    pub is_rerun: bool,
+    pub output: OcrRunOutput,
+}
+
+pub type OcrMailbox = Arc<Mutex<VecDeque<OcrUiResult>>>;
 pub type TransformMailbox = Arc<Mutex<VecDeque<TransformUiResult>>>;
 pub type UpdateMailbox = Arc<Mutex<Option<(bool, Result<Option<ReleaseInfo>, String>)>>>;
 pub type PasteErrorMailbox = Arc<Mutex<VecDeque<PasteFeedback>>>;

@@ -1,5 +1,6 @@
 import { Theme } from "../theme.slint";
 import { I18n } from "../i18n.slint";
+import { OcrLanguageOption } from "../models.slint";
 import { ControlButton } from "common.slint";
 import { SmoothScroll } from "smooth_scroll.slint";
 
@@ -682,6 +683,155 @@ export component TransformMenuOverlay inherits Rectangle {
                 if root.is-json: TransformGroupHeader { title: I18n.transform-group-json; }
                 if root.is-json: TransformMenuItem { label: I18n.transform-json; accent: true; clicked => { root.select("json"); } }
                 if root.is-json: TransformMenuItem { label: I18n.transform-json-minify; accent: true; clicked => { root.select("json_minify"); } }
+            }
+        }
+    }
+}
+
+export component OcrLanguageMenuOverlay inherits Rectangle {
+    in property <[OcrLanguageOption]> options;
+    in property <string> current-tag: "";
+    callback select(string);
+    callback dismiss();
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    TouchArea {
+        clicked => { root.dismiss(); }
+    }
+
+    Rectangle {
+        width: 268px;
+        height: min(260px, max(42px, options.length * 33px + 10px));
+        x: 16px;
+        y: 96px;
+        border-radius: 9px;
+        border-width: Theme.hairline;
+        border-color: Theme.border;
+        background: Theme.surface-raised;
+        clip: true;
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: #00000048;
+
+        TouchArea {}
+
+        SmoothScroll {
+            width: 100%;
+            height: 100%;
+
+            VerticalLayout {
+                padding: 4px;
+                spacing: 1px;
+                alignment: start;
+
+                for opt in root.options: Rectangle {
+                    height: 32px;
+                    border-radius: Theme.radius-control;
+                    background: ta.pressed ? Theme.pressed
+                        : ta.has-hover ? Theme.hover
+                        : opt.tag == root.current-tag ? Theme.selected
+                        : transparent;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: opt.label;
+                            font-family: Theme.ui-font;
+                            font-size: 13px;
+                            font-weight: opt.tag == root.current-tag ? Theme.medium : Theme.regular;
+                            color: opt.tag == root.current-tag ? Theme.accent : Theme.primary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if opt.tag == root.current-tag: Image {
+                            source: @image-url("../../assets/icons/check.svg");
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            colorize: Theme.accent;
+                        }
+                    }
+
+                    ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select(opt.tag); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component ConfirmOcrOverwriteOverlay inherits Rectangle {
+    callback cancel();
+    callback confirm();
+
+    width: 100%;
+    height: 100%;
+    background: #070b1480;
+
+    TouchArea {
+        clicked => { root.cancel(); }
+    }
+
+    Rectangle {
+        width: 340px;
+        height: dlg-box.preferred-height + 40px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.radius-window;
+        border-width: Theme.hairline;
+        border-color: Theme.rim;
+        background: Theme.surface-raised;
+        drop-shadow-blur: 28px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #00000060;
+
+        TouchArea {}
+
+        dlg-box := VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+
+            Text {
+                text: I18n.ocr-overwrite-title;
+                font-family: Theme.ui-font;
+                font-size: 17px;
+                font-weight: Theme.semibold;
+                color: Theme.primary;
+            }
+
+            Text {
+                text: I18n.ocr-overwrite-desc;
+                font-family: Theme.ui-font;
+                font-size: 13.5px;
+                color: Theme.secondary;
+                wrap: word-wrap;
+            }
+
+            Rectangle { height: 6px; }
+
+            HorizontalLayout {
+                spacing: 8px;
+                ControlButton {
+                    horizontal-stretch: 1;
+                    text: I18n.cancel;
+                    clicked => { root.cancel(); }
+                }
+                ControlButton {
+                    horizontal-stretch: 1;
+                    text: I18n.ocr-overwrite-confirm;
+                    primary: true;
+                    clicked => { root.confirm(); }
+                }
             }
         }
     }

@@ -1,15 +1,15 @@
 import { Theme } from "theme.slint";
 import { I18n, LanguageOption } from "i18n.slint";
-import { ClipRowData, CategoryTabData, GlyphRowData, PreviewData } from "models.slint";
+import { ClipRowData, CategoryTabData, GlyphRowData, PreviewData, OcrLanguageOption } from "models.slint";
 import { IconButton, KeyCap } from "components/common.slint";
 import { ClipRow } from "components/clip_row.slint";
 import { PickerView } from "components/picker_view.slint";
 import { PreviewView, EditorView } from "components/preview_view.slint";
 import { SettingsView, ExcludedAppsView, ShortcutsView, UpdateView } from "components/settings_view.slint";
-import { FilterMenuOverlay, MoreMenuOverlay, ItemContextMenuOverlay, ConfirmClearOverlay, TransformMenuOverlay } from "components/overlays.slint";
+import { FilterMenuOverlay, MoreMenuOverlay, ItemContextMenuOverlay, ConfirmClearOverlay, TransformMenuOverlay, OcrLanguageMenuOverlay, ConfirmOcrOverwriteOverlay } from "components/overlays.slint";
 import { SmoothScroll } from "components/smooth_scroll.slint";
 
-export { Theme, I18n, LanguageOption, ClipRowData, CategoryTabData, GlyphRowData, PreviewData }
+export { Theme, I18n, LanguageOption, ClipRowData, CategoryTabData, GlyphRowData, PreviewData, OcrLanguageOption }
 
 component TabItem inherits Rectangle {
     in property <image> icon;
@@ -163,6 +163,10 @@ export component AppWindow inherits Window {
     in-out property <bool> editor-is-json: false;
     in-out property <bool> editor-can-reset: false;
     in-out property <bool> transform-busy: false;
+    in-out property <bool> editor-ocr-active: false;
+    in property <[OcrLanguageOption]> ocr-languages;
+    in-out property <string> editor-ocr-lang-tag: "";
+    in-out property <string> editor-ocr-lang-label: "";
     in-out property <float> preview-image-zoom: 1.0;
     in-out property <bool> preview-image-fit: true;
     in-out property <bool> ocr-busy: false;
@@ -177,7 +181,10 @@ export component AppWindow inherits Window {
     changed page => {
         root.language-picker-open = false;
         root.hotkey-picker-open = false;
-        if root.active-overlay == "transform-menu" {
+        if root.active-overlay == "transform-menu"
+            || root.active-overlay == "ocr-lang-menu"
+            || root.active-overlay == "confirm-ocr-overwrite"
+        {
             root.active-overlay = "";
         }
     }
@@ -282,6 +289,8 @@ export component AppWindow inherits Window {
 
     // OCR, Save PNG, Transforms & Updates callbacks
     callback run-ocr();
+    callback select-ocr-lang(string);
+    callback rerun-ocr(bool); // force_overwrite
     callback save-image();
     callback open-item-url(int);
     callback transform-clip(int, string, bool); // (idx, kind, paste_directly)
@@ -358,7 +367,7 @@ export component AppWindow inherits Window {
 
             // Editor shortcuts
             if root.page == "editor" {
-                if ev.modifiers.control && ev.text == Key.Return && !root.transform-busy {
+                if ev.modifiers.control && ev.text == Key.Return && !root.transform-busy && !root.ocr-busy {
                     root.paste-edited(root.editor-text);
                     return accept;
                 }
@@ -1262,6 +1271,9 @@ export component AppWindow inherits Window {
                 is-json: root.editor-is-json;
                 can-reset: root.editor-can-reset;
                 transform-busy: root.transform-busy;
+                ocr-active: root.editor-ocr-active;
+                ocr-busy: root.ocr-busy;
+                ocr-lang-label: root.editor-ocr-lang-label;
                 back => { root.go-back(); }
                 paste-edited(t) => { root.paste-edited(t); }
                 copy-edited(t) => { root.copy-edited(t); }
@@ -1271,6 +1283,10 @@ export component AppWindow inherits Window {
                     root.active-overlay = root.active-overlay == "transform-menu" ? "" : "transform-menu";
                 }
                 reset-editor => { root.reset-editor(); }
+                open-ocr-lang-menu => {
+                    root.active-overlay = root.active-overlay == "ocr-lang-menu" ? "" : "ocr-lang-menu";
+                }
+                rerun-ocr => { root.rerun-ocr(false); }
             }
 
             // === INLINE SETTINGS ===
@@ -1531,6 +1547,28 @@ export component AppWindow inherits Window {
                 }
                 dismiss => {
                     root.active-overlay = "";
+                }
+            }
+
+            if root.active-overlay == "ocr-lang-menu": OcrLanguageMenuOverlay {
+                options: root.ocr-languages;
+                current-tag: root.editor-ocr-lang-tag;
+                select(tag) => {
+                    root.active-overlay = "";
+                    root.select-ocr-lang(tag);
+                }
+                dismiss => {
+                    root.active-overlay = "";
+                }
+            }
+
+            if root.active-overlay == "confirm-ocr-overwrite": ConfirmOcrOverwriteOverlay {
+                cancel => {
+                    root.active-overlay = "";
+                }
+                confirm => {
+                    root.active-overlay = "";
+                    root.rerun-ocr(true);
                 }
             }
         }

@@ -1,6 +1,6 @@
 use crate::app::controller::{latest_current_paste_feedback, parse_context_clip_id, Controller};
 use crate::app::workers::{
-    OcrMailbox, TransformMailbox, TransformTarget, UiMailboxes, UpdateMailbox,
+    OcrMailbox, OcrUiResult, TransformMailbox, TransformTarget, UiMailboxes, UpdateMailbox,
 };
 use crate::config::{AccentMode, Config, MaterialMode, PauseState, ThemeMode, WindowPosition};
 use crate::diagnostics;
@@ -10,11 +10,10 @@ use crate::storage::db::Database;
 use crate::transform::TransformKind;
 use crate::updater::{download_and_launch_update, fetch_latest_release};
 use crate::win32::clipboard::{current_clipboard_seq, write_text};
-use crate::win32::ocr::recognize_image_file;
+use crate::win32::ocr::recognize_image_file_with_options;
 use crate::win32::save_dialog::save_png_dialog;
 use crate::win32::service::{
-    is_recording_paused, now_unix_secs, PAUSE_DURATION_15M, PAUSE_DURATION_1H, PAUSE_DURATION_30M,
-    PAUSE_DURATION_5M,
+    now_unix_secs, PAUSE_DURATION_15M, PAUSE_DURATION_1H, PAUSE_DURATION_30M, PAUSE_DURATION_5M,
 };
 use crate::win32::system::{
     is_elevated_task_enabled, is_registry_autostart_enabled, is_running_elevated,
@@ -194,44 +193,8 @@ fn register_window_and_section_callbacks(
                         .map(|mut q| q.drain(..).collect())
                         .unwrap_or_default();
                     let mut c = ctrl.borrow_mut();
-                    for (req_seq, result, src_app) in drained {
-                        if req_seq != c.ocr_seq
-                            || !c.popup_visible
-                            || app.get_page().as_str() != "preview"
-                        {
-                            continue;
-                        }
-                        app.set_ocr_busy(false);
-                        match result {
-                            Ok(text) => {
-                                let _ = c.next_paste_seq();
-                                let copied = write_text(&text).is_written();
-                                if !is_recording_paused()
-                                    && c.policy.privacy_snapshot().capture_allowed
-                                    && let Ok(d) = c.db.lock()
-                                {
-                                    let _ = d.insert_text(&text, &src_app);
-                                }
-                                c.reload_from_db();
-                                c.open_editor_with_working_copy(&app, text.clone(), text);
-                                let msg = if copied {
-                                    c.config.lang.text().ocr_copied
-                                } else {
-                                    c.config.lang.text().ocr_copy_failed
-                                };
-                                c.show_notice(&app, msg, !copied, false, app.as_weak(), &ctrl);
-                            }
-                            Err(err) => {
-                                let msg = if err == "no_text" {
-                                    c.config.lang.text().ocr_no_text
-                                } else if err == "no_language_pack" {
-                                    c.config.lang.text().ocr_missing_language_pack
-                                } else {
-                                    c.config.lang.text().ocr_failed
-                                };
-                                c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
-                            }
-                        }
+                    for res in drained {
+                        c.handle_ocr_ui_result(res, &app, &ctrl);
                     }
                     return;
                 }
@@ -298,6 +261,7 @@ fn register_window_and_section_callbacks(
                 c.view_mut().scroll_y = sy;
             }
             c.clear_notice(&app);
+            c.clear_editor_ocr_state(&app);
             c.cancel_pending_transform(&app);
             c.section = s.to_string();
             app.set_page("list".into());
@@ -641,6 +605,8 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
             if c.delete_clip_for_undo(id).is_some() {
                 c.reload_from_db();
                 if app.get_page().as_str() == "preview" {
+                    c.clear_editor_ocr_state(&app);
+                    c.cancel_pending_transform(&app);
                     c.preview_item = None;
                     app.set_page("list".into());
                 }
@@ -763,6 +729,7 @@ fn register_preview_editor_and_tools_callbacks(
         app.on_open_editor(move || {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
+            c.clear_editor_ocr_state(&app);
             let text = c
                 .preview_item
                 .as_ref()
@@ -780,6 +747,10 @@ fn register_preview_editor_and_tools_callbacks(
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
             c.cancel_pending_transform(&app);
+            if app.get_ocr_busy() {
+                // Cancel any in-flight OCR re-run so it never overwrites active typing
+                c.cancel_pending_ocr(&app);
+            }
             let s = text.as_str();
             c.editor_user_edited = true;
             app.set_editor_can_reset(s != c.editor_original_text);
@@ -911,7 +882,9 @@ fn register_preview_editor_and_tools_callbacks(
             let cur = app.get_page().to_string();
             match cur.as_str() {
                 "editor" => {
-                    ctrl.borrow_mut().cancel_pending_transform(&app);
+                    let mut c = ctrl.borrow_mut();
+                    c.cancel_pending_transform(&app);
+                    c.clear_editor_ocr_state(&app);
                     app.set_page("preview".into());
                 }
                 "excluded" | "update" => {
@@ -962,29 +935,148 @@ fn register_preview_editor_and_tools_callbacks(
         });
     }
 
-    // Offline Windows OCR ("Extract text")
+    // Offline Windows OCR ("Extract text" from Preview)
     {
         let ctrl = Rc::clone(ctrl);
         let weak = app.as_weak();
         let ocr_box = Arc::clone(&ocr_mailbox);
         app.on_run_ocr(move || {
             let Some(app) = weak.upgrade() else { return };
-            let (req_seq, img_path, src_app) = {
+            let (req_seq, clip_id, img_path, src_app, ui_lang) = {
                 let mut c = ctrl.borrow_mut();
                 c.ocr_seq = c.ocr_seq.wrapping_add(1);
                 let seq = c.ocr_seq;
+                let ui_lang = c.config.lang.as_str().to_string();
                 let Some(ref rec) = c.preview_item else { return };
                 let Some(ref p) = rec.image_path else { return };
-                (seq, std::path::PathBuf::from(p), rec.source_app.clone())
+                (
+                    seq,
+                    rec.id,
+                    std::path::PathBuf::from(p),
+                    rec.source_app.clone(),
+                    ui_lang,
+                )
             };
+            let windows_lang = Controller::windows_ocr_locale_tag();
             app.set_ocr_busy(true);
             let weak_done = app.as_weak();
             let mailbox = Arc::clone(&ocr_box);
 
             std::thread::spawn(move || {
-                let result = recognize_image_file(&img_path);
+                let output = recognize_image_file_with_options(
+                    &img_path,
+                    &ui_lang,
+                    &windows_lang,
+                    None,
+                );
                 if let Ok(mut q) = mailbox.lock() {
-                    q.push_back((req_seq, result, src_app));
+                    q.push_back(OcrUiResult {
+                        req_seq,
+                        clip_id,
+                        image_path: img_path,
+                        src_app,
+                        requested_lang: String::new(),
+                        is_rerun: false,
+                        output,
+                    });
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_done.upgrade() {
+                        app.invoke_section_changed("__ocr_done".into());
+                    }
+                });
+            });
+        });
+    }
+
+    // Select OCR language in Editor dropdown ("Automatic" or an installed Windows pack)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_select_ocr_lang(move |tag| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            let req = tag.as_str().trim();
+            let valid = req.is_empty()
+                || c.editor_ocr_installed
+                    .iter()
+                    .any(|info| info.tag.eq_ignore_ascii_case(req));
+            if !valid {
+                return;
+            }
+            c.cancel_pending_ocr(&app);
+            c.editor_ocr_lang_tag = req.to_string();
+            c.sync_ocr_language_options(&app);
+        });
+    }
+
+    // Manual OCR re-run in Editor (updates Editor working copy ONLY; protects manual edits)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        let ocr_box = Arc::clone(&ocr_mailbox);
+        app.on_rerun_ocr(move |force_overwrite| {
+            let Some(app) = weak.upgrade() else { return };
+            if app.get_page().as_str() != "editor" {
+                return;
+            }
+            let (req_seq, clip_id, img_path, ui_lang, requested_lang) = {
+                let mut c = ctrl.borrow_mut();
+                if !force_overwrite
+                    && Controller::editor_needs_ocr_overwrite_confirm(
+                        c.editor_user_edited,
+                        app.get_editor_text().as_str(),
+                        &c.editor_original_text,
+                    )
+                {
+                    app.set_active_overlay("confirm-ocr-overwrite".into());
+                    return;
+                }
+                let Some(clip_id) = c.editor_ocr_clip_id else {
+                    return;
+                };
+                let Some(img_path) = c.editor_ocr_image_path.clone() else {
+                    return;
+                };
+                c.cancel_pending_transform(&app);
+                c.editor_user_edited = false;
+                c.ocr_seq = c.ocr_seq.wrapping_add(1);
+                let seq = c.ocr_seq;
+                (
+                    seq,
+                    clip_id,
+                    img_path,
+                    c.config.lang.as_str().to_string(),
+                    c.editor_ocr_lang_tag.clone(),
+                )
+            };
+            let windows_lang = Controller::windows_ocr_locale_tag();
+            app.set_ocr_busy(true);
+            let weak_done = app.as_weak();
+            let mailbox = Arc::clone(&ocr_box);
+
+            std::thread::spawn(move || {
+                let manual = if requested_lang.is_empty() {
+                    None
+                } else {
+                    Some(requested_lang.as_str())
+                };
+                let output = recognize_image_file_with_options(
+                    &img_path,
+                    &ui_lang,
+                    &windows_lang,
+                    manual,
+                );
+                if let Ok(mut q) = mailbox.lock() {
+                    q.push_back(OcrUiResult {
+                        req_seq,
+                        clip_id,
+                        image_path: img_path,
+                        src_app: String::new(),
+                        requested_lang,
+                        is_rerun: true,
+                        output,
+                    });
                 }
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak_done.upgrade() {

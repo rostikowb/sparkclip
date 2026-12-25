@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// (e.g. recent emoji, theme, update timestamps) never overwrite `config.toml` with defaults.
 static CONFIG_SAFE_MODE: AtomicBool = AtomicBool::new(false);
 
-pub fn detect_system_language() -> Language {
+pub fn detect_system_locale_tag() -> String {
     use windows::Win32::Globalization::{
         GetUserDefaultLocaleName, GetUserDefaultUILanguage, LCIDToLocaleName,
     };
@@ -25,15 +25,23 @@ pub fn detect_system_language() -> Language {
         }
     };
     if len == 0 {
-        return Language::EN;
+        return String::new();
     }
     let slice_len = len.min(buf.len());
     let end = buf[..slice_len]
         .iter()
         .position(|&c| c == 0)
         .unwrap_or(slice_len);
-    let tag = String::from_utf16_lossy(&buf[..end]);
-    Language::from_locale_tag(&tag)
+    String::from_utf16_lossy(&buf[..end])
+}
+
+pub fn detect_system_language() -> Language {
+    let tag = detect_system_locale_tag();
+    if tag.is_empty() {
+        Language::EN
+    } else {
+        Language::from_locale_tag(&tag)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

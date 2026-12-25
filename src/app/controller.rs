@@ -4,10 +4,13 @@ use crate::app::format::{
 };
 use crate::app::runtime_policy::RuntimePolicy;
 use crate::app::workers::{
-    HotkeyUiEvent, PasteErrorMailbox, PasteFeedback, PasteMessage, PauseUiEvent, TransformMailbox,
-    TransformTarget, TransformUiResult,
+    HotkeyUiEvent, OcrUiResult, PasteErrorMailbox, PasteFeedback, PasteMessage, PauseUiEvent,
+    TransformMailbox, TransformTarget, TransformUiResult,
 };
-use crate::config::{resolve_startup_pause_state, AccentMode, Config, PauseState, ThemeMode};
+use crate::config::{
+    detect_system_locale_tag, resolve_startup_pause_state, AccentMode, Config, PauseState,
+    ThemeMode,
+};
 use crate::diagnostics;
 use crate::i18n::Language;
 use crate::search::catalog::{find_glyph, GlyphGroup, GlyphItem, EMOJI_GROUPS, SYMBOL_GROUPS};
@@ -24,6 +27,7 @@ use crate::win32::clipboard::{
     write_text, ClipboardWriteOutcome,
 };
 use crate::win32::dcomp_backend;
+use crate::win32::ocr::OcrLanguageInfo;
 use crate::win32::paste::{capture_foreground_window, paste_into_window};
 use crate::win32::service::{
     bump_history_gen, bump_privacy_gen, current_pause_snapshot, current_pause_state,
@@ -38,7 +42,8 @@ use crate::win32::window::{
     apply_dwm_appearance, configure_popup_window, hide_popup, position_and_show_popup,
 };
 use crate::{
-    AppWindow, CategoryTabData, ClipRowData, GlyphCellData, GlyphRowData, PreviewData, Theme,
+    AppWindow, CategoryTabData, ClipRowData, GlyphCellData, GlyphRowData, OcrLanguageOption,
+    PreviewData, Theme,
 };
 
 use slint::{Color, ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -364,6 +369,10 @@ pub struct Controller {
     pub preview_item: Option<ClipRecord>,
     pub editor_original_text: String,
     pub editor_user_edited: bool,
+    pub editor_ocr_clip_id: Option<i64>,
+    pub editor_ocr_image_path: Option<std::path::PathBuf>,
+    pub editor_ocr_lang_tag: String,
+    pub editor_ocr_installed: Vec<OcrLanguageInfo>,
     pub pending_focus_clip_id: Option<i64>,
 
     pub pending_undo: Option<ClipRecord>,
@@ -430,6 +439,10 @@ impl Controller {
             preview_item: None,
             editor_original_text: String::new(),
             editor_user_edited: false,
+            editor_ocr_clip_id: None,
+            editor_ocr_image_path: None,
+            editor_ocr_lang_tag: String::new(),
+            editor_ocr_installed: Vec::new(),
             pending_focus_clip_id: None,
             pending_undo: None,
             pending_paste_error: None,
@@ -1710,8 +1723,7 @@ impl Controller {
 
     pub fn hide_popup_window(&mut self, app: &AppWindow) {
         self.apply_pending_retention_prune(app, None);
-        self.ocr_seq = self.ocr_seq.wrapping_add(1);
-        app.set_ocr_busy(false);
+        self.clear_editor_ocr_state(app);
         self.cancel_pending_transform(app);
         self.focus_timer.stop();
         self.trim_timer.stop();
@@ -2135,9 +2147,192 @@ impl Controller {
         }
     }
 
-    pub fn open_preview_for(&mut self, app: &AppWindow, rec: ClipRecord) {
+    pub fn cancel_pending_ocr(&mut self, app: &AppWindow) {
         self.ocr_seq = self.ocr_seq.wrapping_add(1);
         app.set_ocr_busy(false);
+    }
+
+    pub fn clear_editor_ocr_state(&mut self, app: &AppWindow) {
+        self.cancel_pending_ocr(app);
+        self.editor_ocr_clip_id = None;
+        self.editor_ocr_image_path = None;
+        self.editor_ocr_lang_tag.clear();
+        app.set_editor_ocr_active(false);
+        app.set_editor_ocr_lang_tag(SharedString::default());
+        app.set_editor_ocr_lang_label(SharedString::default());
+        app.set_ocr_languages(ModelRc::new(VecModel::<OcrLanguageOption>::default()));
+    }
+
+    pub fn sync_ocr_language_options(&self, app: &AppWindow) {
+        let auto_label = self.config.lang.text().ocr_auto_label;
+        let mut opts = Vec::with_capacity(self.editor_ocr_installed.len() + 1);
+        opts.push(OcrLanguageOption {
+            tag: SharedString::default(),
+            label: auto_label.into(),
+        });
+        let mut current_label = auto_label.to_string();
+        for info in &self.editor_ocr_installed {
+            if !self.editor_ocr_lang_tag.is_empty()
+                && info.tag.eq_ignore_ascii_case(&self.editor_ocr_lang_tag)
+            {
+                current_label = info.display_name.clone();
+            }
+            opts.push(OcrLanguageOption {
+                tag: info.tag.clone().into(),
+                label: info.display_name.clone().into(),
+            });
+        }
+        app.set_ocr_languages(ModelRc::new(VecModel::from(opts)));
+        app.set_editor_ocr_lang_tag(self.editor_ocr_lang_tag.clone().into());
+        app.set_editor_ocr_lang_label(current_label.into());
+    }
+
+    /// Pure guard verifying whether an incoming background OCR result is still valid
+    /// for the current popup, page, image clip, selected language, and edit state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn should_accept_ocr_result(
+        req_seq: u64,
+        current_seq: u64,
+        popup_visible: bool,
+        page: &str,
+        is_rerun: bool,
+        res_clip_id: i64,
+        preview_clip_id: Option<i64>,
+        editor_ocr_clip_id: Option<i64>,
+        requested_lang: &str,
+        current_editor_lang: &str,
+        editor_user_edited: bool,
+    ) -> bool {
+        if req_seq != current_seq || !popup_visible {
+            return false;
+        }
+        if is_rerun {
+            page == "editor"
+                && editor_ocr_clip_id == Some(res_clip_id)
+                && current_editor_lang.eq_ignore_ascii_case(requested_lang)
+                && !editor_user_edited
+        } else {
+            page == "preview" && preview_clip_id == Some(res_clip_id)
+        }
+    }
+
+    /// Returns true if the Editor working copy has user edits or chained transforms
+    /// that must be confirmed before a manual OCR re-run replaces the text.
+    pub fn editor_needs_ocr_overwrite_confirm(
+        editor_user_edited: bool,
+        current_text: &str,
+        original_text: &str,
+    ) -> bool {
+        editor_user_edited || current_text != original_text
+    }
+
+    pub fn windows_ocr_locale_tag() -> String {
+        detect_system_locale_tag()
+    }
+
+    pub fn handle_ocr_ui_result(
+        &mut self,
+        res: OcrUiResult,
+        app: &AppWindow,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        let page = app.get_page().to_string();
+        let preview_clip_id = self.preview_item.as_ref().map(|r| r.id);
+        if !Self::should_accept_ocr_result(
+            res.req_seq,
+            self.ocr_seq,
+            self.popup_visible,
+            &page,
+            res.is_rerun,
+            res.clip_id,
+            preview_clip_id,
+            self.editor_ocr_clip_id,
+            &res.requested_lang,
+            &self.editor_ocr_lang_tag,
+            self.editor_user_edited,
+        ) {
+            return;
+        }
+
+        app.set_ocr_busy(false);
+        self.editor_ocr_installed = res.output.installed_languages;
+
+        if res.is_rerun {
+            // Re-run updates the Editor working copy ONLY:
+            // - Never writes to system clipboard
+            // - Never inserts into history DB
+            // - Never mutates ClipRecord
+            self.sync_ocr_language_options(app);
+            match res.output.result {
+                Ok(text) => {
+                    self.open_editor_with_working_copy(app, text.clone(), text);
+                    let msg = self.config.lang.text().ocr_updated;
+                    self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
+                }
+                Err(err) => {
+                    let msg = self.ocr_error_message(&err);
+                    self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+                }
+            }
+            return;
+        }
+
+        match res.output.result {
+            Ok(text) => {
+                let _ = self.next_paste_seq();
+                let copied = write_text(&text).is_written();
+                if !is_recording_paused()
+                    && self.policy.privacy_snapshot().capture_allowed
+                    && let Ok(d) = self.db.lock()
+                {
+                    let _ = d.insert_text(&text, &res.src_app);
+                }
+                self.reload_from_db();
+                self.editor_ocr_clip_id = Some(res.clip_id);
+                self.editor_ocr_image_path = Some(res.image_path);
+                self.editor_ocr_lang_tag.clear();
+                app.set_editor_ocr_active(true);
+                self.sync_ocr_language_options(app);
+                self.open_editor_with_working_copy(app, text.clone(), text);
+                let msg = if copied {
+                    self.config.lang.text().ocr_copied
+                } else {
+                    self.config.lang.text().ocr_copy_failed
+                };
+                self.show_notice(app, msg, !copied, false, app.as_weak(), ctrl_rc);
+            }
+            Err(err) => {
+                if err == "no_text"
+                    && res.output.had_untested_languages
+                    && !self.editor_ocr_installed.is_empty()
+                {
+                    // Automatic mode reached its bounded attempt budget without finding text,
+                    // but additional installed packs exist: open Editor so the user can pick one.
+                    self.editor_ocr_clip_id = Some(res.clip_id);
+                    self.editor_ocr_image_path = Some(res.image_path);
+                    self.editor_ocr_lang_tag.clear();
+                    app.set_editor_ocr_active(true);
+                    self.sync_ocr_language_options(app);
+                    self.open_editor_with_working_copy(app, String::new(), String::new());
+                }
+                let msg = self.ocr_error_message(&err);
+                self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+            }
+        }
+    }
+
+    fn ocr_error_message(&self, err: &str) -> &'static str {
+        if err == "no_text" {
+            self.config.lang.text().ocr_no_text
+        } else if err == "no_language_pack" {
+            self.config.lang.text().ocr_missing_language_pack
+        } else {
+            self.config.lang.text().ocr_failed
+        }
+    }
+
+    pub fn open_preview_for(&mut self, app: &AppWindow, rec: ClipRecord) {
+        self.clear_editor_ocr_state(app);
         self.cancel_pending_transform(app);
         self.view_mut().scroll_y = app.get_list_scroll_y();
         let lang = self.config.lang;
@@ -2579,5 +2774,51 @@ mod tests {
 
         let literal_res = run(r#""is:pinned""#);
         assert_eq!(literal_res.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_literal]);
+    }
+
+    #[test]
+    fn ocr_result_guard_discards_stale_image_language_page_popup_and_user_edits() {
+        // Initial OCR from Preview
+        assert!(Controller::should_accept_ocr_result(
+            3, 3, true, "preview", false, 10, Some(10), None, "", "", false
+        ));
+        assert!(!Controller::should_accept_ocr_result(
+            2, 3, true, "preview", false, 10, Some(10), None, "", "", false
+        ));
+        assert!(!Controller::should_accept_ocr_result(
+            3, 3, false, "preview", false, 10, Some(10), None, "", "", false
+        ));
+        assert!(!Controller::should_accept_ocr_result(
+            3, 3, true, "list", false, 10, Some(10), None, "", "", false
+        ));
+        assert!(!Controller::should_accept_ocr_result(
+            3, 3, true, "preview", false, 10, Some(11), None, "", "", false
+        ));
+
+        // Manual re-run in Editor
+        assert!(Controller::should_accept_ocr_result(
+            5, 5, true, "editor", true, 10, Some(10), Some(10), "ja-JP", "ja-jp", false
+        ));
+        // Language changed before result arrived -> discard
+        assert!(!Controller::should_accept_ocr_result(
+            5, 5, true, "editor", true, 10, Some(10), Some(10), "ja-JP", "uk-UA", false
+        ));
+        // User edited text while re-run was in flight -> discard
+        assert!(!Controller::should_accept_ocr_result(
+            5, 5, true, "editor", true, 10, Some(10), Some(10), "ja-JP", "ja-JP", true
+        ));
+        // Different image clip -> discard
+        assert!(!Controller::should_accept_ocr_result(
+            5, 5, true, "editor", true, 10, Some(10), Some(99), "ja-JP", "ja-JP", false
+        ));
+        // Navigated back to Preview -> discard
+        assert!(!Controller::should_accept_ocr_result(
+            5, 5, true, "preview", true, 10, Some(10), Some(10), "ja-JP", "ja-JP", false
+        ));
+
+        // Overwrite protection check for both manual typing and chained transforms
+        assert!(!Controller::editor_needs_ocr_overwrite_confirm(false, "hello", "hello"));
+        assert!(Controller::editor_needs_ocr_overwrite_confirm(true, "hello", "hello"));
+        assert!(Controller::editor_needs_ocr_overwrite_confirm(false, "HELLO", "hello"));
     }
 }
