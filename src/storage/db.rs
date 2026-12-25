@@ -222,23 +222,23 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_clips_pinned ON clips(pinned, updated_at DESC);
             ",
         )?;
-        if !Self::table_has_column(&conn, "is_json")? {
-            conn.execute(
-                "ALTER TABLE clips ADD COLUMN is_json INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !Self::table_has_column(&conn, "search_norm")? {
-            conn.execute(
-                "ALTER TABLE clips ADD COLUMN search_norm TEXT NOT NULL DEFAULT ''",
-                [],
-            )?;
-        }
         const CURRENT_SCHEMA_VERSION: i32 = 4;
         let prev_version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if prev_version < CURRENT_SCHEMA_VERSION {
             let tx = conn.unchecked_transaction()?;
             if prev_version < 3 {
+                if !Self::table_has_column(&tx, "is_json")? {
+                    tx.execute(
+                        "ALTER TABLE clips ADD COLUMN is_json INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )?;
+                }
+                if !Self::table_has_column(&tx, "search_norm")? {
+                    tx.execute(
+                        "ALTER TABLE clips ADD COLUMN search_norm TEXT NOT NULL DEFAULT ''",
+                        [],
+                    )?;
+                }
                 // v0.2.0 updated fuzzy::normalize() to fold Turkish/Azerbaijani İ (U+0307) and ı -> i.
                 // Reset stale pre-v0.2.0 search_norm values atomically so read-only search works
                 // immediately and the background migration worker re-populates them in batches.
@@ -551,6 +551,43 @@ impl Database {
             let norm = crate::search::fuzzy::normalize(&row.1);
             if terms.iter().all(|t| norm.contains(t)) {
                 hits.insert(row.0);
+            }
+        }
+
+        // 3. Cross-field deep match for pinned named long clips (>512 chars):
+        // allows queries combining terms from `custom_title` and tail text past char 512,
+        // while strictly excluding unpinned rows so hidden titles can never match.
+        let mut pinned_named_stmt = self.conn.prepare(
+            "SELECT id, custom_title, search_norm, text_content
+             FROM clips
+             WHERE pinned != 0
+               AND custom_title IS NOT NULL
+               AND custom_title != ''
+               AND length(text_content) > 512",
+        )?;
+        let pinned_named_rows = pinned_named_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for (id, title, search_norm, text_content) in pinned_named_rows.flatten() {
+            if hits.contains(&id) {
+                continue;
+            }
+            let title_norm = crate::search::fuzzy::normalize(&title);
+            let body_norm = if search_norm.is_empty() {
+                crate::search::fuzzy::normalize(&text_content)
+            } else {
+                search_norm
+            };
+            if terms
+                .iter()
+                .all(|t| title_norm.contains(t) || body_norm.contains(t))
+            {
+                hits.insert(id);
             }
         }
 
@@ -1510,7 +1547,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let img_dir = dir.path().join("img");
 
-        // 1. v1 -> v4 (no search_norm, no custom_title, user_version = 1)
+        // 1. v1 -> v4 (no is_json, no search_norm, no custom_title, user_version = 1)
         {
             let db_path = dir.path().join("v1.db");
             {
@@ -1531,7 +1568,6 @@ mod tests {
                         file_dir TEXT,
                         files_list TEXT,
                         pinned INTEGER NOT NULL DEFAULT 0,
-                        is_json INTEGER NOT NULL DEFAULT 0,
                         created_at INTEGER NOT NULL,
                         updated_at INTEGER NOT NULL
                     );
@@ -1549,6 +1585,7 @@ mod tests {
             let db = Database::open(&db_path, &img_dir).unwrap();
             let ver: i32 = db.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
             assert_eq!(ver, 4);
+            assert!(Database::table_has_column(&db.conn, "is_json").unwrap());
             assert!(Database::table_has_column(&db.conn, "search_norm").unwrap());
             assert!(Database::table_has_column(&db.conn, "custom_title").unwrap());
             assert!(db.has_pending_search_norm_backfill().unwrap());

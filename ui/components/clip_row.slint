@@ -156,7 +156,7 @@ export component ClipRow inherits Rectangle {
 
             // Text row supports up to 2 lines cleanly pinned at the top without vertical-center clipping
             if item.kind == "text": Rectangle {
-                height: min(item.custom-title != "" ? 34px : 40px, text-title.preferred-height);
+                height: min(item.custom-title != "" ? 36px : 40px, text-title.preferred-height);
                 clip: true;
                 text-title := Text {
                     x: 0px;

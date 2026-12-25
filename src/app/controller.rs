@@ -3073,5 +3073,41 @@ mod tests {
             db.search_deep_ids(free).unwrap()
         });
         assert_eq!(res_restored.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_unpinned]);
+
+        // 6. Cross-field deep search: custom_title + tail text past char 512 matches ONLY while pinned
+        let long_body = format!("{} tail_eu_central_99", "boilerplate ".repeat(60));
+        assert!(long_body.len() > 512);
+        let id_long = db.insert_text(&long_body, "PowerShell").unwrap();
+        db.toggle_pin(id_long).unwrap();
+        db.set_custom_title(id_long, Some("İnek Deploy Runbook")).unwrap();
+
+        let summaries_long = db.list_summaries().unwrap();
+        let res_cross_deep = filter_clip_summaries(
+            &summaries_long,
+            false,
+            "all",
+            "is:pinned inek tail_eu_central_99",
+            |free| db.search_deep_ids(free).unwrap(),
+        );
+        assert_eq!(
+            res_cross_deep.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![id_long],
+            "Cross-field deep search must match pinned custom_title + body >512 chars"
+        );
+
+        // Unpinning the long clip immediately hides its custom_title from cross-field deep search
+        db.toggle_pin(id_long).unwrap();
+        let summaries_long_unpinned = db.list_summaries().unwrap();
+        let res_cross_hidden = filter_clip_summaries(
+            &summaries_long_unpinned,
+            false,
+            "all",
+            "inek tail_eu_central_99",
+            |free| db.search_deep_ids(free).unwrap(),
+        );
+        assert!(
+            res_cross_hidden.is_empty(),
+            "Unpinned long clip must never match hidden custom_title in deep search"
+        );
     }
 }

@@ -848,11 +848,13 @@ export component RenameSnippetOverlay inherits Rectangle {
     in-out property <string> draft: "";
     in property <int> char-count: 0;
     in property <int> max-chars: 64;
+    out property <bool> input-focused: rename-input.has-focus;
     callback draft-edited(string);
     callback cancel();
     callback save();
 
     public function focus-input() {
+        rename-input.computed-x = 0px;
         rename-input.focus();
         rename-input.select-all();
     }
@@ -868,7 +870,7 @@ export component RenameSnippetOverlay inherits Rectangle {
 
     Rectangle {
         width: 348px;
-        height: dlg-box.preferred-height + 40px;
+        height: dlg-box.preferred-height;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         border-radius: Theme.radius-window;
@@ -881,9 +883,11 @@ export component RenameSnippetOverlay inherits Rectangle {
 
         TouchArea {
             enabled: root.visible;
+            clicked => { rename-input.focus(); }
         }
 
         dlg-box := VerticalLayout {
+            width: 100%;
             padding: 20px;
             spacing: 10px;
 
@@ -893,6 +897,7 @@ export component RenameSnippetOverlay inherits Rectangle {
                 font-size: 17px;
                 font-weight: Theme.semibold;
                 color: Theme.primary;
+                wrap: word-wrap;
             }
 
             Text {
@@ -917,9 +922,11 @@ export component RenameSnippetOverlay inherits Rectangle {
 
                     Rectangle {
                         horizontal-stretch: 1;
+                        min-width: 1px;
                         height: 100%;
+                        clip: true;
 
-                        if root.draft == "": Text {
+                        if root.draft == "" && rename-input.preedit-text == "": Text {
                             width: 100%;
                             height: 100%;
                             text: I18n.rename-placeholder;
@@ -931,7 +938,10 @@ export component RenameSnippetOverlay inherits Rectangle {
                         }
 
                         rename-input := TextInput {
-                            width: 100%;
+                            property <length> computed-x: 0px;
+
+                            x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
+                            width: max(parent.width - self.text-cursor-width, self.preferred-width);
                             height: 100%;
                             enabled: root.visible;
                             vertical-alignment: center;
@@ -942,6 +952,13 @@ export component RenameSnippetOverlay inherits Rectangle {
                             selection-foreground-color: Theme.on-accent;
                             single-line: true;
                             text <=> root.draft;
+                            cursor-position-changed(cursor-position) => {
+                                if cursor-position.x + self.computed-x < 0px {
+                                    self.computed-x = -cursor-position.x;
+                                } else if cursor-position.x + self.computed-x > parent.width - self.text-cursor-width {
+                                    self.computed-x = parent.width - cursor-position.x - self.text-cursor-width;
+                                }
+                            }
                             edited => {
                                 root.draft-edited(self.text);
                             }
@@ -959,6 +976,7 @@ export component RenameSnippetOverlay inherits Rectangle {
                         icon-size: 14px;
                         clicked => {
                             root.draft = "";
+                            rename-input.computed-x = 0px;
                             root.draft-edited("");
                             rename-input.focus();
                         }

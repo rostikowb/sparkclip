@@ -188,6 +188,7 @@ export component AppWindow inherits Window {
         {
             root.active-overlay = "";
             root.rename-clip-id = "";
+            root.rename-draft = "";
         }
     }
     in property <bool> pref-startup: false;
@@ -352,6 +353,7 @@ export component AppWindow inherits Window {
                     root.active-overlay = "";
                     root.context-clip-id = "";
                     root.rename-clip-id = "";
+                    root.rename-draft = "";
                     root.focus-search();
                 } else if root.hotkey-picker-open {
                     root.hotkey-picker-open = false;
@@ -371,9 +373,12 @@ export component AppWindow inherits Window {
             // While modal dialog or popup menu is open, ignore background hotkeys
             if root.active-overlay != "" {
                 if root.active-overlay == "rename" {
-                    if ev.text == Key.Return {
-                        root.save-rename(root.rename-clip-id, root.rename-draft);
-                        return accept;
+                    if ev.text == Key.Return && !ev.modifiers.control && !ev.modifiers.alt && !ev.modifiers.meta {
+                        if !rename-overlay.input-focused {
+                            root.save-rename(root.rename-clip-id, root.rename-draft);
+                            return accept;
+                        }
+                        return reject;
                     }
                     if ev.text == Key.Tab || ev.text == Key.Backtab {
                         return accept;
@@ -1623,6 +1628,7 @@ export component AppWindow inherits Window {
                 cancel => {
                     root.active-overlay = "";
                     root.rename-clip-id = "";
+                    root.rename-draft = "";
                     root.focus-search();
                 }
                 save => {
