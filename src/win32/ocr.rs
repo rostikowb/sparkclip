@@ -42,23 +42,28 @@ pub fn recognize_image_file_with_options(
     windows_lang: &str,
     manual_lang_tag: Option<&str>,
 ) -> OcrRunOutput {
-    let bytes = match preprocess_for_ocr(png_path) {
-        Ok(b) => b,
-        Err(err) => {
-            return OcrRunOutput {
-                result: Err(err),
-                installed_languages: Vec::new(),
-                had_untested_languages: false,
-            };
-        }
-    };
-
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let did_init = hr.is_ok();
         let output = {
-            // Inner scope ensures all WinRT OCR/bitmap/stream objects drop BEFORE CoUninitialize.
-            recognize_bytes_inner(&bytes, ui_lang, windows_lang, manual_lang_tag)
+            // Inner scope ensures all WinRT OCR/bitmap/stream objects (including
+            // OcrEngine::MaxImageDimension) run while COM is initialized and drop
+            // BEFORE CoUninitialize.
+            let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).clamp(1000, 4096);
+            match preprocess_for_ocr(png_path, max_dim) {
+                Ok(bytes) => recognize_bytes_inner(&bytes, ui_lang, windows_lang, manual_lang_tag),
+                Err(err) => {
+                    let installed_languages = enumerate_installed_languages()
+                        .into_iter()
+                        .map(|(info, _)| info)
+                        .collect();
+                    OcrRunOutput {
+                        result: Err(err),
+                        installed_languages,
+                        had_untested_languages: false,
+                    }
+                }
+            }
         };
         if did_init {
             CoUninitialize();
@@ -69,7 +74,7 @@ pub fn recognize_image_file_with_options(
 
 /// Automatically normalizes dark-mode screenshots (inverts to dark text on white)
 /// and upscales smaller UI screenshots 2x so Windows OCR reads crisp glyphs.
-pub fn preprocess_for_ocr(png_path: &Path) -> Result<Vec<u8>, String> {
+fn preprocess_for_ocr(png_path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
     let dyn_img = image::open(png_path).map_err(|e| format!("open image: {e}"))?;
     let mut rgba = dyn_img.to_rgba8();
 
@@ -97,7 +102,6 @@ pub fn preprocess_for_ocr(png_path: &Path) -> Result<Vec<u8>, String> {
         }
     }
 
-    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).clamp(1000, 4096);
     if rgba.width() > max_dim || rgba.height() > max_dim {
         let scale = (max_dim as f64 / rgba.width() as f64)
             .min(max_dim as f64 / rgba.height() as f64);
@@ -261,6 +265,8 @@ fn is_cjk(c: char) -> bool {
     matches!(
         c as u32,
         0x1100..=0x11FF
+            | 0x3005..=0x3007
+            | 0x303B
             | 0x3040..=0x309F
             | 0x30A0..=0x30FF
             | 0x3130..=0x318F
@@ -270,6 +276,10 @@ fn is_cjk(c: char) -> bool {
             | 0xF900..=0xFAFF
             | 0xFF66..=0xFF9F
     )
+}
+
+fn is_ocr_digit(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c as u32, 0xFF10..=0xFF19)
 }
 
 fn is_junk_char(c: char) -> bool {
@@ -364,7 +374,7 @@ pub fn score_ocr_readability(text: &str) -> i64 {
                 geo += 1;
             } else if c.is_alphabetic() {
                 other_alpha += 1;
-            } else if c.is_ascii_digit() {
+            } else if is_ocr_digit(c) {
                 digits += 1;
             } else if matches!(c, '\'' | '’' | '-')
                 && i > 0
@@ -744,11 +754,13 @@ mod tests {
         assert!(score_ocr_readability(vietnamese_nfd) > 100);
         assert!(score_ocr_readability(vietnamese) > score_ocr_readability(garble));
 
-        // Japanese (Kanji + Hiragana + Katakana with CJK punctuation), Chinese, Korean
-        let japanese = "設定を開いて、日本語のテキストを認識します。";
+        // Japanese (Kanji + Hiragana + Katakana + iteration mark 々 + fullwidth digits)
+        let japanese = "設定を開いて、人々の生活と２０２６年のテキストを認識します。";
         let chinese = "繁體中文與簡體中文文字辨識測試";
         let korean = "한국어 텍스트 인식 테스트입니다";
-        assert!(score_ocr_readability(japanese) > 200);
+        assert!(score_ocr_readability(japanese) > 250);
+        assert!(score_ocr_readability("人々の生活") > 50);
+        assert!(score_ocr_readability("２０２６年") > 20);
         assert!(score_ocr_readability(chinese) > 150);
         assert!(score_ocr_readability(korean) > 150);
         assert!(score_ocr_readability(japanese) > score_ocr_readability(garble));

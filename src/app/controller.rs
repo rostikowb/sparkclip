@@ -29,6 +29,7 @@ use crate::win32::clipboard::{
 use crate::win32::dcomp_backend;
 use crate::win32::ocr::OcrLanguageInfo;
 use crate::win32::paste::{capture_foreground_window, paste_into_window};
+use crate::win32::privacy::friendly_app_name;
 use crate::win32::service::{
     bump_history_gen, bump_privacy_gen, current_pause_snapshot, current_pause_state,
     format_local_hhmm, is_recording_paused, now_unix_secs, reconcile_pause_after_safe_mode_exit,
@@ -2081,7 +2082,7 @@ impl Controller {
                 page == "preview" && preview_clip_id == Some(*clip_id)
             }
             TransformTarget::EditorChain => page == "editor",
-            TransformTarget::ContextPaste => true,
+            TransformTarget::ContextPaste => page == "list",
         }
     }
 
@@ -2163,28 +2164,49 @@ impl Controller {
         app.set_ocr_languages(ModelRc::new(VecModel::<OcrLanguageOption>::default()));
     }
 
-    pub fn sync_ocr_language_options(&self, app: &AppWindow) {
+    pub fn sync_ocr_language_options(&mut self, app: &AppWindow) {
         let auto_label = self.config.lang.text().ocr_auto_label;
         let mut opts = Vec::with_capacity(self.editor_ocr_installed.len() + 1);
         opts.push(OcrLanguageOption {
             tag: SharedString::default(),
             label: auto_label.into(),
         });
+        let mut matched = false;
         let mut current_label = auto_label.to_string();
         for info in &self.editor_ocr_installed {
             if !self.editor_ocr_lang_tag.is_empty()
                 && info.tag.eq_ignore_ascii_case(&self.editor_ocr_lang_tag)
             {
                 current_label = info.display_name.clone();
+                matched = true;
             }
             opts.push(OcrLanguageOption {
                 tag: info.tag.clone().into(),
                 label: info.display_name.clone().into(),
             });
         }
+        if !self.editor_ocr_lang_tag.is_empty() && !matched {
+            // Selected language pack is no longer installed: keep state aligned with "Automatic".
+            self.editor_ocr_lang_tag.clear();
+        }
         app.set_ocr_languages(ModelRc::new(VecModel::from(opts)));
         app.set_editor_ocr_lang_tag(self.editor_ocr_lang_tag.clone().into());
         app.set_editor_ocr_lang_label(current_label.into());
+    }
+
+    /// Checks whether a clip's stored `source_app` (friendly display name or exe name)
+    /// matches any entry in `excluded_apps` so OCR never bypasses privacy exclusions.
+    pub fn is_source_app_excluded(source_app: &str, excluded_apps: &[String]) -> bool {
+        let trimmed = source_app.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        excluded_apps.iter().any(|excl| {
+            let e = excl.trim();
+            !e.is_empty()
+                && (e.eq_ignore_ascii_case(trimmed)
+                    || friendly_app_name(e).eq_ignore_ascii_case(trimmed))
+        })
     }
 
     /// Pure guard verifying whether an incoming background OCR result is still valid
@@ -2281,13 +2303,24 @@ impl Controller {
             Ok(text) => {
                 let _ = self.next_paste_seq();
                 let copied = write_text(&text).is_written();
-                if !is_recording_paused()
-                    && self.policy.privacy_snapshot().capture_allowed
-                    && let Ok(d) = self.db.lock()
-                {
-                    let _ = d.insert_text(&text, &res.src_app);
+                // Acquire Database lock BEFORE RuntimePolicy lock (R3-02) and enforce
+                // pause, Safe Mode, and excluded_apps privacy rules before inserting.
+                let inserted = if let Ok(d) = self.db.lock() {
+                    let priv_snap = self.policy.privacy_snapshot();
+                    if !is_recording_paused()
+                        && priv_snap.capture_allowed
+                        && !Self::is_source_app_excluded(&res.src_app, &priv_snap.excluded_apps)
+                    {
+                        d.insert_text(&text, &res.src_app).is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if inserted {
+                    self.reload_from_db();
                 }
-                self.reload_from_db();
                 self.editor_ocr_clip_id = Some(res.clip_id);
                 self.editor_ocr_image_path = Some(res.image_path);
                 self.editor_ocr_lang_tag.clear();
@@ -2702,6 +2735,24 @@ mod tests {
             Some(42),
             &editor_target
         ));
+
+        let ctx_target = TransformTarget::ContextPaste;
+        assert!(Controller::is_transform_result_current(
+            9,
+            9,
+            true,
+            "list",
+            None,
+            &ctx_target
+        ));
+        assert!(!Controller::is_transform_result_current(
+            9,
+            9,
+            true,
+            "settings",
+            None,
+            &ctx_target
+        ));
     }
 
     #[test]
@@ -2820,5 +2871,14 @@ mod tests {
         assert!(!Controller::editor_needs_ocr_overwrite_confirm(false, "hello", "hello"));
         assert!(Controller::editor_needs_ocr_overwrite_confirm(true, "hello", "hello"));
         assert!(Controller::editor_needs_ocr_overwrite_confirm(false, "HELLO", "hello"));
+
+        // Privacy exclusion check matches both raw exe names and friendly display names
+        let excluded = vec!["KeePassXC.exe".to_string(), "code.exe".to_string(), "notepad.exe".to_string()];
+        assert!(Controller::is_source_app_excluded("KeePassXC.exe", &excluded));
+        assert!(Controller::is_source_app_excluded("KeePassXC", &excluded));
+        assert!(Controller::is_source_app_excluded("VS Code", &excluded));
+        assert!(Controller::is_source_app_excluded("Notepad", &excluded));
+        assert!(!Controller::is_source_app_excluded("Chrome", &excluded));
+        assert!(!Controller::is_source_app_excluded("", &excluded));
     }
 }

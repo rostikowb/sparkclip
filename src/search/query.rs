@@ -26,7 +26,8 @@ impl ParsedQuery {
 
     /// Returns true only when SQLite Deep Search is needed:
     /// - Skipped completely when free text is empty (e.g. filter-only queries).
-    /// - Skipped when the active type filter(s) exclude all long-text clip kinds.
+    /// - Skipped when the active type filter(s) exclude all long-text clip kinds
+    ///   or contradict the active UI type filter.
     pub fn should_run_deep_search(&self, ui_type_filter: &str) -> bool {
         if !self.has_free_text() {
             return false;
@@ -34,13 +35,22 @@ impl ParsedQuery {
         if matches!(ui_type_filter, "image" | "color") {
             return false;
         }
-        if !self.type_filters.is_empty()
-            && self
+        if !self.type_filters.is_empty() {
+            if self
                 .type_filters
                 .iter()
                 .all(|k| matches!(k, ClipKind::Image | ClipKind::Color))
-        {
-            return false;
+            {
+                return false;
+            }
+            if ui_type_filter != "all"
+                && !self
+                    .type_filters
+                    .iter()
+                    .any(|k| k.as_str() == ui_type_filter)
+            {
+                return false;
+            }
         }
         true
     }
@@ -91,23 +101,36 @@ fn next_token(raw: &str, pos: &mut usize) -> Option<(String, bool)> {
         return None;
     }
 
-    // Fully quoted literal token: e.g. `"is:pinned"` or `"app:chrome"`
+    // Fully quoted literal token: e.g. `"is:pinned"` or `"app:chrome"`.
+    // Only strip outer quotes when the closing quote ends at whitespace or EOF;
+    // tokens like `"status":` or `"a":"b"` stay intact as plain-text literals.
     if bytes[*pos] == b'"' {
-        *pos += 1;
+        let start = *pos;
+        let mut scan = start + 1;
         let mut out = String::new();
-        while *pos < bytes.len() {
-            let ch = raw[*pos..].chars().next().unwrap();
-            *pos += ch.len_utf8();
-            if ch == '\\' && *pos < bytes.len() && bytes[*pos] == b'"' {
+        while scan < bytes.len() {
+            let ch = raw[scan..].chars().next().unwrap();
+            scan += ch.len_utf8();
+            if ch == '\\' && scan < bytes.len() && bytes[scan] == b'"' {
                 out.push('"');
-                *pos += 1;
+                scan += 1;
             } else if ch == '"' {
                 break;
             } else {
                 out.push(ch);
             }
         }
-        return Some((out, true));
+        let ends_cleanly = scan >= bytes.len()
+            || raw[scan..].chars().next().is_some_and(char::is_whitespace);
+        if ends_cleanly {
+            *pos = scan;
+            return Some((out, true));
+        }
+        while scan < bytes.len() && !raw[scan..].chars().next().is_some_and(char::is_whitespace) {
+            scan += raw[scan..].chars().next().unwrap().len_utf8();
+        }
+        *pos = scan;
+        return Some((raw[start..scan].to_string(), true));
     }
 
     // Unquoted token (with support for `app:"Visual Studio Code"` quoted value)
@@ -273,6 +296,11 @@ mod tests {
         let q2 = parse_search_query(r#""is:pinned" "app:chrome" foo:bar type:string is:active app:"#);
         assert!(!q2.has_filters());
         assert_eq!(q2.free_text, "is:pinned app:chrome foo:bar type:string is:active app:");
+
+        // JSON/code queries with quotes followed by punctuation stay intact without bogus spaces
+        let q3 = parse_search_query(r#""status": "ok" "a":"b""#);
+        assert!(!q3.has_filters());
+        assert_eq!(q3.free_text, r#""status": ok "a":"b""#);
     }
 
     #[test]
@@ -309,8 +337,10 @@ mod tests {
         assert!(!parse_search_query("app:chrome type:url").should_run_deep_search("all"));
         assert!(!parse_search_query("type:image logo").should_run_deep_search("all"));
         assert!(!parse_search_query("type:color #ff0000").should_run_deep_search("all"));
+        assert!(!parse_search_query("type:code needle").should_run_deep_search("text"));
         assert!(!parse_search_query("needle").should_run_deep_search("image"));
         assert!(parse_search_query("type:code needle").should_run_deep_search("all"));
+        assert!(parse_search_query("type:code needle").should_run_deep_search("code"));
         assert!(parse_search_query("app:chrome needle").should_run_deep_search("all"));
     }
 }

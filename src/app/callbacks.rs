@@ -752,8 +752,9 @@ fn register_preview_editor_and_tools_callbacks(
                 c.cancel_pending_ocr(&app);
             }
             let s = text.as_str();
-            c.editor_user_edited = true;
-            app.set_editor_can_reset(s != c.editor_original_text);
+            let modified = s != c.editor_original_text;
+            c.editor_user_edited = modified;
+            app.set_editor_can_reset(modified);
             app.set_editor_is_json(Controller::is_text_valid_json(s));
         });
     }
@@ -847,6 +848,7 @@ fn register_preview_editor_and_tools_callbacks(
         app.on_open_settings(move || {
             let Some(app) = weak.upgrade() else { return };
             let mut c = ctrl.borrow_mut();
+            c.cancel_pending_transform(&app);
             if app.get_page().as_str() == "list" {
                 c.view_mut().scroll_y = app.get_list_scroll_y();
             }
@@ -857,9 +859,11 @@ fn register_preview_editor_and_tools_callbacks(
         });
     }
     {
+        let ctrl = Rc::clone(ctrl);
         let weak = app.as_weak();
         app.on_open_shortcuts(move || {
             if let Some(app) = weak.upgrade() {
+                ctrl.borrow_mut().cancel_pending_transform(&app);
                 app.set_page("keys".into());
             }
         });
@@ -942,6 +946,9 @@ fn register_preview_editor_and_tools_callbacks(
         let ocr_box = Arc::clone(&ocr_mailbox);
         app.on_run_ocr(move || {
             let Some(app) = weak.upgrade() else { return };
+            if app.get_ocr_busy() {
+                return;
+            }
             let (req_seq, clip_id, img_path, src_app, ui_lang) = {
                 let mut c = ctrl.borrow_mut();
                 c.ocr_seq = c.ocr_seq.wrapping_add(1);

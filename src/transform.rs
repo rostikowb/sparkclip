@@ -286,22 +286,47 @@ fn url_decode(text: &str) -> String {
     out
 }
 
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
 /// Splits a single line into Unicode-safe identifier words, handling delimiters (`_`, `-`,
-/// whitespace, punctuation), `camelCase`/`PascalCase` boundaries, digits, and acronyms
-/// (`HTTPServer` -> `["HTTP", "Server"]`, `getHTTPResponse` -> `["get", "HTTP", "Response"]`).
+/// whitespace, punctuation), `camelCase`/`PascalCase` boundaries, digits, combining diacritical
+/// marks (NFD), and acronyms (`HTTPServer` -> `["HTTP", "Server"]`,
+/// `getHTTPResponse` -> `["get", "HTTP", "Response"]`).
 fn split_words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
-    let mut run: Vec<char> = Vec::new();
+    // Each entry is `(base_char, following_combining_marks)` so NFD accents stay attached
+    // to their base letter and never break word boundaries or case transitions.
+    let mut run: Vec<(char, Vec<char>)> = Vec::new();
 
-    let flush_run = |run: &mut Vec<char>, words: &mut Vec<String>| {
+    let flush_run = |run: &mut Vec<(char, Vec<char>)>, words: &mut Vec<String>| {
         if run.is_empty() {
             return;
         }
+        let push_slice = |slice: &[(char, Vec<char>)], words: &mut Vec<String>| {
+            let mut s = String::with_capacity(slice.len());
+            for (base, marks) in slice {
+                s.push(*base);
+                for &m in marks {
+                    s.push(m);
+                }
+            }
+            words.push(s);
+        };
+
         let mut start = 0usize;
         for i in 1..run.len() {
-            let prev = run[i - 1];
-            let curr = run[i];
-            let next = run.get(i + 1).copied();
+            let prev = run[i - 1].0;
+            let curr = run[i].0;
+            let next = run.get(i + 1).map(|(c, _)| *c);
 
             let lower_or_digit_to_upper =
                 (prev.is_lowercase() || prev.is_numeric()) && curr.is_uppercase();
@@ -310,17 +335,21 @@ fn split_words(line: &str) -> Vec<String> {
                 && next.is_some_and(|n| n.is_lowercase());
 
             if lower_or_digit_to_upper || acronym_to_word {
-                words.push(run[start..i].iter().collect());
+                push_slice(&run[start..i], words);
                 start = i;
             }
         }
-        words.push(run[start..].iter().collect());
+        push_slice(&run[start..], words);
         run.clear();
     };
 
     for ch in line.chars() {
-        if ch.is_alphanumeric() {
-            run.push(ch);
+        if is_combining_mark(ch) {
+            if let Some((_, marks)) = run.last_mut() {
+                marks.push(ch);
+            }
+        } else if ch.is_alphanumeric() {
+            run.push((ch, Vec::new()));
         } else {
             flush_run(&mut run, &mut words);
         }
@@ -940,6 +969,23 @@ mod tests {
         assert_eq!(
             apply_transform("ПривітСвіт", TransformKind::SnakeCase).as_deref(),
             Some("привіт_світ")
+        );
+        // NFD combining marks stay attached to their base letters and respect camelCase transitions
+        assert_eq!(
+            apply_transform("re\u{0301}sume\u{0301} builder", TransformKind::CamelCase).as_deref(),
+            Some("re\u{0301}sume\u{0301}Builder")
+        );
+        assert_eq!(
+            apply_transform("cafe\u{0301}Menu", TransformKind::SnakeCase).as_deref(),
+            Some("cafe\u{0301}_menu")
+        );
+        assert_eq!(
+            apply_transform(
+                "tie\u{0302}\u{0301}ng vie\u{0323}\u{0302}t",
+                TransformKind::KebabCase
+            )
+            .as_deref(),
+            Some("tie\u{0302}\u{0301}ng-vie\u{0323}\u{0302}t")
         );
     }
 
