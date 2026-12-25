@@ -1,60 +1,777 @@
+use std::collections::HashSet;
+
+pub const HEAVY_TRANSFORM_THRESHOLD_BYTES: usize = 32 * 1024;
+const MAX_JSON_DEPTH: usize = 512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransformKind {
     TrimClean,
+    RemoveDuplicateLines,
+    RemoveEmptyLines,
+    SortLinesAsc,
+    SortLinesDesc,
+    JoinLines,
     Uppercase,
     Lowercase,
+    CamelCase,
+    PascalCase,
+    SnakeCase,
+    KebabCase,
+    UrlEncode,
+    UrlDecode,
     JsonPretty,
+    JsonMinify,
 }
 
 impl TransformKind {
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "trim" => Some(Self::TrimClean),
+            "dedupe_lines" => Some(Self::RemoveDuplicateLines),
+            "remove_empty_lines" => Some(Self::RemoveEmptyLines),
+            "sort_asc" => Some(Self::SortLinesAsc),
+            "sort_desc" => Some(Self::SortLinesDesc),
+            "join_lines" => Some(Self::JoinLines),
             "upper" => Some(Self::Uppercase),
             "lower" => Some(Self::Lowercase),
+            "camel" => Some(Self::CamelCase),
+            "pascal" => Some(Self::PascalCase),
+            "snake" => Some(Self::SnakeCase),
+            "kebab" => Some(Self::KebabCase),
+            "url_encode" => Some(Self::UrlEncode),
+            "url_decode" => Some(Self::UrlDecode),
             "json" => Some(Self::JsonPretty),
+            "json_minify" => Some(Self::JsonMinify),
             _ => None,
+        }
+    }
+
+    pub fn is_heavy_for(self, byte_len: usize) -> bool {
+        byte_len >= HEAVY_TRANSFORM_THRESHOLD_BYTES
+    }
+}
+
+/// Detects the line ending style of `text` from its first newline (`\r\n` vs `\n`).
+fn detect_eol(text: &str) -> &'static str {
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            return if i > 0 && bytes[i - 1] == b'\r' {
+                "\r\n"
+            } else {
+                "\n"
+            };
+        }
+    }
+    "\n"
+}
+
+/// Splits `text` into lines while preserving its original line ending style and
+/// whether it ended with a trailing line break.
+fn split_lines_preserving_eol(text: &str) -> (Vec<&str>, &'static str, bool) {
+    if text.is_empty() {
+        return (Vec::new(), "\n", false);
+    }
+    let eol = detect_eol(text);
+    let (body, trailing_eol) = if let Some(stripped) = text.strip_suffix("\r\n") {
+        (stripped, true)
+    } else if let Some(stripped) = text.strip_suffix('\n') {
+        (stripped, true)
+    } else {
+        (text, false)
+    };
+    let lines: Vec<&str> = body
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    (lines, eol, trailing_eol)
+}
+
+fn join_lines_preserving_eol(lines: &[&str], eol: &str, trailing_eol: bool) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join(eol);
+    if trailing_eol {
+        out.push_str(eol);
+    }
+    out
+}
+
+fn join_owned_lines_preserving_eol(lines: &[String], eol: &str, trailing_eol: bool) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join(eol);
+    if trailing_eol {
+        out.push_str(eol);
+    }
+    out
+}
+
+fn transform_trim_clean(text: &str) -> String {
+    let eol = detect_eol(text);
+    let mut out = String::with_capacity(text.len());
+    let mut blank_run = 0usize;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !out.is_empty() {
+                out.push_str(eol);
+            }
+        } else {
+            blank_run = 0;
+            if !out.is_empty() {
+                out.push_str(eol);
+            }
+            out.push_str(line);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn transform_remove_duplicate_lines(text: &str) -> String {
+    let (lines, eol, trailing_eol) = split_lines_preserving_eol(text);
+    let mut seen: HashSet<&str> = HashSet::with_capacity(lines.len());
+    let mut kept = Vec::with_capacity(lines.len());
+    for line in lines {
+        if seen.insert(line) {
+            kept.push(line);
+        }
+    }
+    join_lines_preserving_eol(&kept, eol, trailing_eol)
+}
+
+fn transform_remove_empty_lines(text: &str) -> String {
+    let (lines, eol, trailing_eol) = split_lines_preserving_eol(text);
+    let kept: Vec<&str> = lines
+        .into_iter()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    join_lines_preserving_eol(&kept, eol, trailing_eol)
+}
+
+fn transform_sort_lines(text: &str, descending: bool) -> String {
+    let (lines, eol, trailing_eol) = split_lines_preserving_eol(text);
+    let mut keyed: Vec<(String, &str)> = lines
+        .into_iter()
+        .map(|line| (line.to_lowercase(), line))
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    if descending {
+        keyed.reverse();
+    }
+    let sorted: Vec<&str> = keyed.into_iter().map(|(_, line)| line).collect();
+    join_lines_preserving_eol(&sorted, eol, trailing_eol)
+}
+
+fn transform_join_lines(text: &str) -> String {
+    let trimmed_end = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .or_else(|| text.strip_suffix('\r'))
+        .unwrap_or(text);
+    let mut out = String::with_capacity(trimmed_end.len());
+    let mut chars = trimmed_end.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push(' ');
+        } else if c == '\n' {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn url_encode(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(text.len());
+    for &b in text.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Flushes a contiguous run of percent-decoded bytes into `out`.
+/// Valid UTF-8 sequences are decoded; any invalid UTF-8 byte preserves its original
+/// `%XX` token verbatim so malformed sequences are handled predictably and safely.
+fn flush_pct_run(out: &mut String, decoded: &mut Vec<u8>, raw_tokens: &mut Vec<&str>) {
+    if decoded.is_empty() {
+        return;
+    }
+    let mut idx = 0usize;
+    while idx < decoded.len() {
+        match std::str::from_utf8(&decoded[idx..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    out.push_str(
+                        std::str::from_utf8(&decoded[idx..idx + valid_len]).unwrap_or_default(),
+                    );
+                    idx += valid_len;
+                }
+                let bad_len = err.error_len().unwrap_or(1);
+                for tok in &raw_tokens[idx..idx + bad_len] {
+                    out.push_str(tok);
+                }
+                idx += bad_len;
+            }
+        }
+    }
+    decoded.clear();
+    raw_tokens.clear();
+}
+
+/// Decodes percent-encoded UTF-8 text locally:
+/// - `+` is decoded as a single space (`' '`) for query-string compatibility.
+/// - Valid `%XX` sequences forming valid UTF-8 are decoded.
+/// - Malformed `%` sequences (incomplete `%`, non-hex `%ZZ`, or invalid UTF-8 bytes like `%FF`)
+///   are preserved verbatim without failing or corrupting surrounding text.
+fn url_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut decoded: Vec<u8> = Vec::new();
+    let mut raw_tokens: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            raw_tokens.push(&text[i..i + 3]);
+            i += 3;
+            continue;
+        }
+
+        flush_pct_run(&mut out, &mut decoded, &mut raw_tokens);
+
+        if bytes[i] == b'+' {
+            out.push(' ');
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    flush_pct_run(&mut out, &mut decoded, &mut raw_tokens);
+    out
+}
+
+/// Splits a single line into Unicode-safe identifier words, handling delimiters (`_`, `-`,
+/// whitespace, punctuation), `camelCase`/`PascalCase` boundaries, digits, and acronyms
+/// (`HTTPServer` -> `["HTTP", "Server"]`, `getHTTPResponse` -> `["get", "HTTP", "Response"]`).
+fn split_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+
+    let flush_run = |run: &mut Vec<char>, words: &mut Vec<String>| {
+        if run.is_empty() {
+            return;
+        }
+        let mut start = 0usize;
+        for i in 1..run.len() {
+            let prev = run[i - 1];
+            let curr = run[i];
+            let next = run.get(i + 1).copied();
+
+            let lower_or_digit_to_upper =
+                (prev.is_lowercase() || prev.is_numeric()) && curr.is_uppercase();
+            let acronym_to_word = prev.is_uppercase()
+                && curr.is_uppercase()
+                && next.is_some_and(|n| n.is_lowercase());
+
+            if lower_or_digit_to_upper || acronym_to_word {
+                words.push(run[start..i].iter().collect());
+                start = i;
+            }
+        }
+        words.push(run[start..].iter().collect());
+        run.clear();
+    };
+
+    for ch in line.chars() {
+        if ch.is_alphanumeric() {
+            run.push(ch);
+        } else {
+            flush_run(&mut run, &mut words);
+        }
+    }
+    flush_run(&mut run, &mut words);
+    words
+}
+
+fn capitalize_word(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(word.len());
+    for up in first.to_uppercase() {
+        out.push(up);
+    }
+    for ch in chars {
+        for lo in ch.to_lowercase() {
+            out.push(lo);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+enum CaseStyle {
+    Camel,
+    Pascal,
+    Snake,
+    Kebab,
+}
+
+fn convert_case_line(line: &str, style: CaseStyle) -> String {
+    let words = split_words(line);
+    if words.is_empty() {
+        return String::new();
+    }
+    match style {
+        CaseStyle::Camel => {
+            let mut out = words[0].to_lowercase();
+            for w in &words[1..] {
+                out.push_str(&capitalize_word(w));
+            }
+            out
+        }
+        CaseStyle::Pascal => {
+            let mut out = String::new();
+            for w in &words {
+                out.push_str(&capitalize_word(w));
+            }
+            out
+        }
+        CaseStyle::Snake => words
+            .iter()
+            .map(|w| w.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("_"),
+        CaseStyle::Kebab => words
+            .iter()
+            .map(|w| w.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("-"),
+    }
+}
+
+fn transform_case(text: &str, style: CaseStyle) -> String {
+    let (lines, eol, trailing_eol) = split_lines_preserving_eol(text);
+    let converted: Vec<String> = lines
+        .into_iter()
+        .map(|l| convert_case_line(l, style))
+        .collect();
+    join_owned_lines_preserving_eol(&converted, eol, trailing_eol)
+}
+
+// === Token-preserving RFC 8259 JSON validator & lossless formatter ===
+
+#[derive(Clone, Copy)]
+enum JsonFormatMode {
+    ValidateOnly,
+    Minify,
+    Pretty(&'static str),
+}
+
+enum JsonFrame {
+    Object,
+    Array,
+}
+
+enum JsonExpect {
+    Value,
+    ObjectKeyOrEnd,
+    ObjectColon,
+    ObjectCommaOrEnd,
+    ArrayValueOrEnd,
+    ArrayCommaOrEnd,
+    Done,
+}
+
+fn skip_json_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn scan_json_string<'a>(src: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = src.as_bytes();
+    let start = *pos;
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                *pos = i + 1;
+                return Some(&src[start..*pos]);
+            }
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                        i += 1;
+                    }
+                    b'u' => {
+                        if i + 4 >= bytes.len() {
+                            return None;
+                        }
+                        for k in 1..=4 {
+                            if !bytes[i + k].is_ascii_hexdigit() {
+                                return None;
+                            }
+                        }
+                        i += 5;
+                    }
+                    _ => return None,
+                }
+            }
+            0x00..=0x1F => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_json_number<'a>(src: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = src.as_bytes();
+    let start = *pos;
+    let mut i = start;
+
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(&b'0') => {
+            i += 1;
+        }
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return None,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+
+    *pos = i;
+    Some(&src[start..i])
+}
+
+fn push_indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+}
+
+/// Validates RFC 8259 JSON (object or array root) and optionally formats it losslessly
+/// without altering key order, duplicate keys, numeric literals, escape sequences,
+/// or whitespace inside strings.
+fn process_json_lossless(text: &str, mode: JsonFormatMode) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    skip_json_ws(bytes, &mut pos);
+
+    // SparkClip treats only JSON objects and arrays as JSON clips.
+    if !matches!(bytes.get(pos), Some(b'{' | b'[')) {
+        return None;
+    }
+
+    let mut out = match mode {
+        JsonFormatMode::ValidateOnly => String::new(),
+        JsonFormatMode::Minify => String::with_capacity(text.len()),
+        JsonFormatMode::Pretty(_) => String::with_capacity(text.len() + text.len() / 4),
+    };
+    let mut stack: Vec<JsonFrame> = Vec::with_capacity(16);
+    let mut expect = JsonExpect::Value;
+
+    let after_value = |stack: &[JsonFrame]| -> JsonExpect {
+        match stack.last() {
+            Some(JsonFrame::Object) => JsonExpect::ObjectCommaOrEnd,
+            Some(JsonFrame::Array) => JsonExpect::ArrayCommaOrEnd,
+            None => JsonExpect::Done,
+        }
+    };
+
+    loop {
+        skip_json_ws(bytes, &mut pos);
+        match expect {
+            JsonExpect::Done => {
+                return if pos == bytes.len() { Some(out) } else { None };
+            }
+            JsonExpect::ObjectKeyOrEnd => {
+                if bytes.get(pos) == Some(&b'}') {
+                    pos += 1;
+                    stack.pop()?;
+                    if !matches!(mode, JsonFormatMode::ValidateOnly) {
+                        out.push('}');
+                    }
+                    expect = after_value(&stack);
+                } else if bytes.get(pos) == Some(&b'"') {
+                    let key = scan_json_string(text, &mut pos)?;
+                    match mode {
+                        JsonFormatMode::ValidateOnly => {}
+                        JsonFormatMode::Minify => out.push_str(key),
+                        JsonFormatMode::Pretty(eol) => {
+                            out.push_str(eol);
+                            push_indent(&mut out, stack.len());
+                            out.push_str(key);
+                        }
+                    }
+                    expect = JsonExpect::ObjectColon;
+                } else {
+                    return None;
+                }
+            }
+            JsonExpect::ObjectColon => {
+                if bytes.get(pos) != Some(&b':') {
+                    return None;
+                }
+                pos += 1;
+                match mode {
+                    JsonFormatMode::ValidateOnly => {}
+                    JsonFormatMode::Minify => out.push(':'),
+                    JsonFormatMode::Pretty(_) => out.push_str(": "),
+                }
+                expect = JsonExpect::Value;
+            }
+            JsonExpect::ObjectCommaOrEnd => {
+                if bytes.get(pos) == Some(&b',') {
+                    pos += 1;
+                    skip_json_ws(bytes, &mut pos);
+                    let key = scan_json_string(text, &mut pos)?;
+                    match mode {
+                        JsonFormatMode::ValidateOnly => {}
+                        JsonFormatMode::Minify => {
+                            out.push(',');
+                            out.push_str(key);
+                        }
+                        JsonFormatMode::Pretty(eol) => {
+                            out.push(',');
+                            out.push_str(eol);
+                            push_indent(&mut out, stack.len());
+                            out.push_str(key);
+                        }
+                    }
+                    expect = JsonExpect::ObjectColon;
+                } else if bytes.get(pos) == Some(&b'}') {
+                    pos += 1;
+                    stack.pop()?;
+                    match mode {
+                        JsonFormatMode::ValidateOnly => {}
+                        JsonFormatMode::Minify => out.push('}'),
+                        JsonFormatMode::Pretty(eol) => {
+                            out.push_str(eol);
+                            push_indent(&mut out, stack.len());
+                            out.push('}');
+                        }
+                    }
+                    expect = after_value(&stack);
+                } else {
+                    return None;
+                }
+            }
+            JsonExpect::ArrayCommaOrEnd => {
+                if bytes.get(pos) == Some(&b',') {
+                    pos += 1;
+                    match mode {
+                        JsonFormatMode::ValidateOnly => {}
+                        JsonFormatMode::Minify => out.push(','),
+                        JsonFormatMode::Pretty(eol) => {
+                            out.push(',');
+                            out.push_str(eol);
+                            push_indent(&mut out, stack.len());
+                        }
+                    }
+                    expect = JsonExpect::Value;
+                } else if bytes.get(pos) == Some(&b']') {
+                    pos += 1;
+                    stack.pop()?;
+                    match mode {
+                        JsonFormatMode::ValidateOnly => {}
+                        JsonFormatMode::Minify => out.push(']'),
+                        JsonFormatMode::Pretty(eol) => {
+                            out.push_str(eol);
+                            push_indent(&mut out, stack.len());
+                            out.push(']');
+                        }
+                    }
+                    expect = after_value(&stack);
+                } else {
+                    return None;
+                }
+            }
+            JsonExpect::ArrayValueOrEnd | JsonExpect::Value => {
+                if matches!(expect, JsonExpect::ArrayValueOrEnd) {
+                    if bytes.get(pos) == Some(&b']') {
+                        pos += 1;
+                        stack.pop()?;
+                        if !matches!(mode, JsonFormatMode::ValidateOnly) {
+                            out.push(']');
+                        }
+                        expect = after_value(&stack);
+                        continue;
+                    }
+                    if let JsonFormatMode::Pretty(eol) = mode {
+                        out.push_str(eol);
+                        push_indent(&mut out, stack.len());
+                    }
+                }
+
+                match *bytes.get(pos)? {
+                    b'{' => {
+                        if stack.len() >= MAX_JSON_DEPTH {
+                            return None;
+                        }
+                        pos += 1;
+                        if !matches!(mode, JsonFormatMode::ValidateOnly) {
+                            out.push('{');
+                        }
+                        stack.push(JsonFrame::Object);
+                        expect = JsonExpect::ObjectKeyOrEnd;
+                    }
+                    b'[' => {
+                        if stack.len() >= MAX_JSON_DEPTH {
+                            return None;
+                        }
+                        pos += 1;
+                        if !matches!(mode, JsonFormatMode::ValidateOnly) {
+                            out.push('[');
+                        }
+                        stack.push(JsonFrame::Array);
+                        expect = JsonExpect::ArrayValueOrEnd;
+                    }
+                    b'"' => {
+                        let s = scan_json_string(text, &mut pos)?;
+                        if !matches!(mode, JsonFormatMode::ValidateOnly) {
+                            out.push_str(s);
+                        }
+                        expect = after_value(&stack);
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        let num = scan_json_number(text, &mut pos)?;
+                        if !matches!(mode, JsonFormatMode::ValidateOnly) {
+                            out.push_str(num);
+                        }
+                        expect = after_value(&stack);
+                    }
+                    b't' => {
+                        if !text[pos..].starts_with("true") {
+                            return None;
+                        }
+                        pos += 4;
+                        if !matches!(mode, JsonFormatMode::ValidateOnly) {
+                            out.push_str("true");
+                        }
+                        expect = after_value(&stack);
+                    }
+                    b'f' => {
+                        if !text[pos..].starts_with("false") {
+                            return None;
+                        }
+                        pos += 5;
+                        if !matches!(mode, JsonFormatMode::ValidateOnly) {
+                            out.push_str("false");
+                        }
+                        expect = after_value(&stack);
+                    }
+                    b'n' => {
+                        if !text[pos..].starts_with("null") {
+                            return None;
+                        }
+                        pos += 4;
+                        if !matches!(mode, JsonFormatMode::ValidateOnly) {
+                            out.push_str("null");
+                        }
+                        expect = after_value(&stack);
+                    }
+                    _ => return None,
+                }
+            }
         }
     }
 }
 
 pub fn is_valid_json(text: &str) -> bool {
-    let trimmed = text.trim();
-    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
-        return false;
-    }
-    serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    process_json_lossless(text, JsonFormatMode::ValidateOnly).is_some()
 }
 
 pub fn apply_transform(text: &str, kind: TransformKind) -> Option<String> {
     match kind {
-        TransformKind::TrimClean => {
-            let mut out = String::with_capacity(text.len());
-            let mut blank_run = 0usize;
-            for raw_line in text.lines() {
-                let line = raw_line.trim();
-                if line.is_empty() {
-                    blank_run += 1;
-                    if blank_run <= 1 && !out.is_empty() {
-                        out.push('\n');
-                    }
-                } else {
-                    blank_run = 0;
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    out.push_str(line);
-                }
-            }
-            Some(out.trim().to_string())
-        }
+        TransformKind::TrimClean => Some(transform_trim_clean(text)),
+        TransformKind::RemoveDuplicateLines => Some(transform_remove_duplicate_lines(text)),
+        TransformKind::RemoveEmptyLines => Some(transform_remove_empty_lines(text)),
+        TransformKind::SortLinesAsc => Some(transform_sort_lines(text, false)),
+        TransformKind::SortLinesDesc => Some(transform_sort_lines(text, true)),
+        TransformKind::JoinLines => Some(transform_join_lines(text)),
         TransformKind::Uppercase => Some(text.to_uppercase()),
         TransformKind::Lowercase => Some(text.to_lowercase()),
+        TransformKind::CamelCase => Some(transform_case(text, CaseStyle::Camel)),
+        TransformKind::PascalCase => Some(transform_case(text, CaseStyle::Pascal)),
+        TransformKind::SnakeCase => Some(transform_case(text, CaseStyle::Snake)),
+        TransformKind::KebabCase => Some(transform_case(text, CaseStyle::Kebab)),
+        TransformKind::UrlEncode => Some(url_encode(text)),
+        TransformKind::UrlDecode => Some(url_decode(text)),
         TransformKind::JsonPretty => {
-            let trimmed = text.trim();
-            let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-            serde_json::to_string_pretty(&val).ok()
+            let eol = detect_eol(text);
+            process_json_lossless(text, JsonFormatMode::Pretty(eol))
         }
+        TransformKind::JsonMinify => process_json_lossless(text, JsonFormatMode::Minify),
     }
 }
 
@@ -68,10 +785,58 @@ mod tests {
         assert!(is_valid_json("  [1, 2, 3]  "));
         assert!(!is_valid_json("123"));
         assert!(!is_valid_json("hello {world}"));
+        assert!(!is_valid_json(r#"{"a": 1,}"#));
+        assert!(!is_valid_json(r#"{"a": 01}"#));
+        assert!(!is_valid_json(r#"{"a": [1, 2,]}"#));
+        assert!(!is_valid_json(r#"{"a": "unterminated}"#));
+        assert!(!is_valid_json("{\"a\": \"bad\nnewline\"}"));
 
         let pretty = apply_transform(r#"{"a":1,"b":[2,3]}"#, TransformKind::JsonPretty).unwrap();
         assert!(pretty.contains('\n'));
         assert!(pretty.contains("  \"a\": 1"));
+    }
+
+    #[test]
+    fn json_pretty_and_minify_preserve_order_duplicates_numbers_escapes_and_string_spaces() {
+        let tricky = r#"{"z": 1.00, "a": 900719925474099312345, "x": 1.50e+10, "text": "Hello   World", "escaped": "a\\\"b", "duplicate": 1, "duplicate": 2}"#;
+        assert!(is_valid_json(tricky));
+
+        let expected_minified = r#"{"z":1.00,"a":900719925474099312345,"x":1.50e+10,"text":"Hello   World","escaped":"a\\\"b","duplicate":1,"duplicate":2}"#;
+        let minified = apply_transform(tricky, TransformKind::JsonMinify).unwrap();
+        assert_eq!(minified, expected_minified);
+
+        let expected_pretty = concat!(
+            "{\n",
+            "  \"z\": 1.00,\n",
+            "  \"a\": 900719925474099312345,\n",
+            "  \"x\": 1.50e+10,\n",
+            "  \"text\": \"Hello   World\",\n",
+            "  \"escaped\": \"a\\\\\\\"b\",\n",
+            "  \"duplicate\": 1,\n",
+            "  \"duplicate\": 2\n",
+            "}"
+        );
+        let pretty = apply_transform(tricky, TransformKind::JsonPretty).unwrap();
+        assert_eq!(pretty, expected_pretty);
+
+        // Round-trip pretty -> minify stays byte-identical
+        assert_eq!(
+            apply_transform(&pretty, TransformKind::JsonMinify).unwrap(),
+            expected_minified
+        );
+    }
+
+    #[test]
+    fn json_pretty_keeps_empty_containers_compact_and_preserves_crlf() {
+        let src = "{\r\n  \"emptyObj\": {},\r\n  \"emptyArr\": [],\r\n  \"nested\": [true, false, null]\r\n}";
+        let pretty = apply_transform(src, TransformKind::JsonPretty).unwrap();
+        assert!(pretty.contains("\r\n"));
+        assert!(pretty.contains("\"emptyObj\": {}"));
+        assert!(pretty.contains("\"emptyArr\": []"));
+        assert_eq!(
+            apply_transform(&pretty, TransformKind::JsonMinify).unwrap(),
+            r#"{"emptyObj":{},"emptyArr":[],"nested":[true,false,null]}"#
+        );
     }
 
     #[test]
@@ -88,5 +853,118 @@ mod tests {
             apply_transform("  hello  \n\n\n\n   world  \r\n", TransformKind::TrimClean).as_deref(),
             Some("hello\n\nworld")
         );
+        assert_eq!(
+            apply_transform("  hello  \r\n\r\n\r\n   world  \r\n", TransformKind::TrimClean)
+                .as_deref(),
+            Some("hello\r\n\r\nworld")
+        );
+    }
+
+    #[test]
+    fn line_transforms_preserve_order_and_line_endings() {
+        assert_eq!(
+            apply_transform("b\r\na\r\nb\r\nc\r\na\r\n", TransformKind::RemoveDuplicateLines)
+                .as_deref(),
+            Some("b\r\na\r\nc\r\n")
+        );
+        assert_eq!(
+            apply_transform("a\r\n\r\n   \r\nb\r\n", TransformKind::RemoveEmptyLines).as_deref(),
+            Some("a\r\nb\r\n")
+        );
+        assert_eq!(
+            apply_transform("\n   \n\t\n", TransformKind::RemoveEmptyLines).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            apply_transform("Banana\r\napple\r\nCherry", TransformKind::SortLinesAsc).as_deref(),
+            Some("apple\r\nBanana\r\nCherry")
+        );
+        assert_eq!(
+            apply_transform("Banana\napple\nCherry", TransformKind::SortLinesDesc).as_deref(),
+            Some("Cherry\nBanana\napple")
+        );
+        assert_eq!(
+            apply_transform("one\r\ntwo\nthree\r\n", TransformKind::JoinLines).as_deref(),
+            Some("one two three")
+        );
+    }
+
+    #[test]
+    fn url_encode_and_decode_handle_unicode_plus_and_malformed_percent() {
+        let orig = "Привіт світ! +100% & a=b/c?d=🔥";
+        let enc = apply_transform(orig, TransformKind::UrlEncode).unwrap();
+        assert!(!enc.contains(' '));
+        assert!(enc.contains("%20"));
+        assert!(enc.contains("%2B"));
+        assert!(enc.contains("%25"));
+        assert_eq!(
+            apply_transform(&enc, TransformKind::UrlDecode).as_deref(),
+            Some(orig)
+        );
+
+        // + -> space, valid UTF-8 decoded, malformed % sequences preserved verbatim
+        assert_eq!(
+            apply_transform("hello+world%21+100%25+%ZZ+%2+%", TransformKind::UrlDecode).as_deref(),
+            Some("hello world! 100% %ZZ %2 %")
+        );
+        // Invalid UTF-8 byte %FF preserved verbatim while surrounding valid UTF-8 decodes
+        assert_eq!(
+            apply_transform("%D0%9F%FF%D1%80", TransformKind::UrlDecode).as_deref(),
+            Some("П%FFр")
+        );
+    }
+
+    #[test]
+    fn case_transforms_handle_acronyms_delimiters_and_unicode() {
+        assert_eq!(
+            apply_transform("HTTPServer_response-code", TransformKind::CamelCase).as_deref(),
+            Some("httpServerResponseCode")
+        );
+        assert_eq!(
+            apply_transform("getHTTPResponseCode", TransformKind::SnakeCase).as_deref(),
+            Some("get_http_response_code")
+        );
+        assert_eq!(
+            apply_transform("XMLHttpRequest", TransformKind::KebabCase).as_deref(),
+            Some("xml-http-request")
+        );
+        assert_eq!(
+            apply_transform("hello_world-test", TransformKind::PascalCase).as_deref(),
+            Some("HelloWorldTest")
+        );
+        // Unicode & multiline CRLF preservation
+        assert_eq!(
+            apply_transform("привіт_світ\r\nїжак-туман", TransformKind::PascalCase).as_deref(),
+            Some("ПривітСвіт\r\nЇжакТуман")
+        );
+        assert_eq!(
+            apply_transform("ПривітСвіт", TransformKind::SnakeCase).as_deref(),
+            Some("привіт_світ")
+        );
+    }
+
+    #[test]
+    fn chained_transforms_compose_cleanly() {
+        let raw = "  beta \n\n alpha \n beta \n  gamma \n";
+        let s1 = apply_transform(raw, TransformKind::TrimClean).unwrap();
+        let s2 = apply_transform(&s1, TransformKind::RemoveEmptyLines).unwrap();
+        let s3 = apply_transform(&s2, TransformKind::RemoveDuplicateLines).unwrap();
+        let s4 = apply_transform(&s3, TransformKind::SortLinesAsc).unwrap();
+        assert_eq!(s4, "alpha\nbeta\ngamma");
+    }
+
+    #[test]
+    fn heavy_threshold_triggers_async_and_handles_large_multimb_input() {
+        assert!(!TransformKind::SortLinesAsc.is_heavy_for(1024));
+        assert!(TransformKind::SortLinesAsc.is_heavy_for(HEAVY_TRANSFORM_THRESHOLD_BYTES));
+
+        let mut big = String::with_capacity(2 * 1024 * 1024);
+        for i in (0..40_000).rev() {
+            big.push_str(&format!("line_{i:05}_payload_text_content_sample\r\n"));
+        }
+        assert!(TransformKind::SortLinesAsc.is_heavy_for(big.len()));
+        let sorted = apply_transform(&big, TransformKind::SortLinesAsc).unwrap();
+        assert!(sorted.starts_with("line_00000_"));
+        assert!(sorted.contains("\r\n"));
     }
 }

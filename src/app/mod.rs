@@ -9,7 +9,7 @@ use crate::app::controller::Controller;
 use crate::app::runtime_policy::RuntimePolicy;
 use crate::app::workers::{
     spawn_search_norm_backfill_worker, start_workers, HotkeyMailbox, OcrMailbox,
-    PasteErrorMailbox, PauseMailbox, UpdateMailbox,
+    PasteErrorMailbox, PauseMailbox, TransformMailbox, UiMailboxes, UpdateMailbox,
 };
 use crate::config::{resolve_startup_pause_state, Config, PauseState, WindowPosition};
 use crate::i18n;
@@ -87,6 +87,7 @@ pub fn run_app(
     let app = AppWindow::new()?;
 
     let ocr_mailbox: OcrMailbox = Arc::new(Mutex::new(VecDeque::new()));
+    let transform_mailbox: TransformMailbox = Arc::new(Mutex::new(VecDeque::new()));
     let update_mailbox: UpdateMailbox = Arc::new(Mutex::new(None));
     let paste_error_mailbox: PasteErrorMailbox = Arc::new(Mutex::new(VecDeque::new()));
     let hotkey_mailbox: HotkeyMailbox = Arc::new(Mutex::new(VecDeque::new()));
@@ -135,11 +136,14 @@ pub fn run_app(
     let _update_timers = register_all_callbacks(
         &app,
         &ctrl,
-        ocr_mailbox,
-        update_mailbox,
-        paste_error_mailbox,
-        hotkey_mailbox,
-        pause_mailbox,
+        UiMailboxes {
+            ocr: ocr_mailbox,
+            transform: transform_mailbox,
+            update: update_mailbox,
+            paste_error: paste_error_mailbox,
+            hotkey: hotkey_mailbox,
+            pause: pause_mailbox,
+        },
     );
 
     // Run until explicit Tray -> Quit (never exits when popup is hidden!)

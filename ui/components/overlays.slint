@@ -1,6 +1,7 @@
 import { Theme } from "../theme.slint";
 import { I18n } from "../i18n.slint";
 import { ControlButton } from "common.slint";
+import { SmoothScroll } from "smooth_scroll.slint";
 
 component MenuRow inherits Rectangle {
     in property <image> icon;
@@ -551,6 +552,136 @@ export component ConfirmClearOverlay inherits Rectangle {
                     danger-filled: true;
                     clicked => { root.confirm(); }
                 }
+            }
+        }
+    }
+}
+
+component TransformGroupHeader inherits Rectangle {
+    in property <string> title;
+    height: 24px;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 4px;
+        Text {
+            text: root.title;
+            font-family: Theme.ui-font;
+            font-size: 11px;
+            font-weight: Theme.semibold;
+            color: Theme.muted;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component TransformMenuItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> mono: false;
+    in property <bool> accent: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: Theme.radius-control;
+    background: ta.pressed ? Theme.pressed
+        : ta.has-hover ? (accent ? Theme.selected : Theme.hover)
+        : transparent;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            font-family: mono ? Theme.mono-font : Theme.ui-font;
+            font-size: mono ? 12.5px : 13px;
+            color: accent ? Theme.accent : Theme.primary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component TransformMenuOverlay inherits Rectangle {
+    in property <bool> is-json: false;
+    callback select(string);
+    callback dismiss();
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    TouchArea {
+        clicked => { root.dismiss(); }
+    }
+
+    Rectangle {
+        width: 244px;
+        height: min(336px, parent.height - 130px);
+        x: clamp(16px, 8px, parent.width - self.width - 8px);
+        y: parent.height - self.height - 102px;
+        border-radius: 9px;
+        border-width: Theme.hairline;
+        border-color: Theme.border;
+        background: Theme.surface-raised;
+        clip: true;
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: #00000048;
+
+        TouchArea {} // block backdrop dismiss inside popup
+
+        SmoothScroll {
+            width: 100%;
+            height: 100%;
+
+            VerticalLayout {
+                padding: 4px;
+                spacing: 1px;
+                alignment: start;
+
+                TransformGroupHeader { title: I18n.transform-group-lines; }
+                TransformMenuItem { label: I18n.transform-trim; clicked => { root.select("trim"); } }
+                TransformMenuItem { label: I18n.transform-dedupe-lines; clicked => { root.select("dedupe_lines"); } }
+                TransformMenuItem { label: I18n.transform-remove-empty; clicked => { root.select("remove_empty_lines"); } }
+                TransformMenuItem { label: I18n.transform-sort-asc; clicked => { root.select("sort_asc"); } }
+                TransformMenuItem { label: I18n.transform-sort-desc; clicked => { root.select("sort_desc"); } }
+                TransformMenuItem { label: I18n.transform-join-lines; clicked => { root.select("join_lines"); } }
+
+                Rectangle {
+                    height: 7px;
+                    Rectangle { x: 6px; y: 3px; width: parent.width - 12px; height: 1px; background: Theme.border; }
+                }
+
+                TransformGroupHeader { title: I18n.transform-group-case; }
+                TransformMenuItem { label: I18n.transform-uppercase; clicked => { root.select("upper"); } }
+                TransformMenuItem { label: I18n.transform-lowercase; clicked => { root.select("lower"); } }
+                TransformMenuItem { label: "camelCase"; mono: true; clicked => { root.select("camel"); } }
+                TransformMenuItem { label: "PascalCase"; mono: true; clicked => { root.select("pascal"); } }
+                TransformMenuItem { label: "snake_case"; mono: true; clicked => { root.select("snake"); } }
+                TransformMenuItem { label: "kebab-case"; mono: true; clicked => { root.select("kebab"); } }
+
+                Rectangle {
+                    height: 7px;
+                    Rectangle { x: 6px; y: 3px; width: parent.width - 12px; height: 1px; background: Theme.border; }
+                }
+
+                TransformGroupHeader { title: I18n.transform-group-url; }
+                TransformMenuItem { label: I18n.transform-url-encode; clicked => { root.select("url_encode"); } }
+                TransformMenuItem { label: I18n.transform-url-decode; clicked => { root.select("url_decode"); } }
+
+                if root.is-json: Rectangle {
+                    height: 7px;
+                    Rectangle { x: 6px; y: 3px; width: parent.width - 12px; height: 1px; background: Theme.border; }
+                }
+
+                if root.is-json: TransformGroupHeader { title: I18n.transform-group-json; }
+                if root.is-json: TransformMenuItem { label: I18n.transform-json; accent: true; clicked => { root.select("json"); } }
+                if root.is-json: TransformMenuItem { label: I18n.transform-json-minify; accent: true; clicked => { root.select("json_minify"); } }
             }
         }
     }

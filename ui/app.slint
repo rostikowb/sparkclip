@@ -6,7 +6,7 @@ import { ClipRow } from "components/clip_row.slint";
 import { PickerView } from "components/picker_view.slint";
 import { PreviewView, EditorView } from "components/preview_view.slint";
 import { SettingsView, ExcludedAppsView, ShortcutsView, UpdateView } from "components/settings_view.slint";
-import { FilterMenuOverlay, MoreMenuOverlay, ItemContextMenuOverlay, ConfirmClearOverlay } from "components/overlays.slint";
+import { FilterMenuOverlay, MoreMenuOverlay, ItemContextMenuOverlay, ConfirmClearOverlay, TransformMenuOverlay } from "components/overlays.slint";
 import { SmoothScroll } from "components/smooth_scroll.slint";
 
 export { Theme, I18n, LanguageOption, ClipRowData, CategoryTabData, GlyphRowData, PreviewData }
@@ -160,6 +160,9 @@ export component AppWindow inherits Window {
     // Preview & Editor
     in property <PreviewData> preview-data;
     in-out property <string> editor-text: "";
+    in-out property <bool> editor-is-json: false;
+    in-out property <bool> editor-can-reset: false;
+    in-out property <bool> transform-busy: false;
     in-out property <float> preview-image-zoom: 1.0;
     in-out property <bool> preview-image-fit: true;
     in-out property <bool> ocr-busy: false;
@@ -174,6 +177,9 @@ export component AppWindow inherits Window {
     changed page => {
         root.language-picker-open = false;
         root.hotkey-picker-open = false;
+        if root.active-overlay == "transform-menu" {
+            root.active-overlay = "";
+        }
     }
     in property <bool> pref-startup: false;
     in property <bool> pref-disable-win-clip: false;
@@ -240,6 +246,9 @@ export component AppWindow inherits Window {
     callback open-external-preview();
     callback paste-edited(string);
     callback copy-edited(string);
+    callback editor-text-edited(string);
+    callback transform-editor(string);
+    callback reset-editor();
     callback picker-category-clicked(int);
     callback pause-for(int);
     callback resume-recording();
@@ -349,7 +358,7 @@ export component AppWindow inherits Window {
 
             // Editor shortcuts
             if root.page == "editor" {
-                if ev.modifiers.control && ev.text == Key.Return {
+                if ev.modifiers.control && ev.text == Key.Return && !root.transform-busy {
                     root.paste-edited(root.editor-text);
                     return accept;
                 }
@@ -1227,6 +1236,7 @@ export component AppWindow inherits Window {
                 image-zoom <=> root.preview-image-zoom;
                 image-fit-mode <=> root.preview-image-fit;
                 ocr-busy: root.ocr-busy;
+                transform-busy: root.transform-busy;
                 is-json: root.preview-is-json;
                 back => { root.go-back(); }
                 paste(plain) => { root.paste-clip(root.selected-index, plain); }
@@ -1238,6 +1248,9 @@ export component AppWindow inherits Window {
                 save-image => { root.save-image(); }
                 open-url => { root.open-item-url(-1); }
                 transform(k) => { root.transform-clip(-1, k, false); }
+                open-transform-menu => {
+                    root.active-overlay = root.active-overlay == "transform-menu" ? "" : "transform-menu";
+                }
             }
 
             // === INLINE WORKING-COPY EDITOR ===
@@ -1246,9 +1259,18 @@ export component AppWindow inherits Window {
                 height: 100%;
                 text <=> root.editor-text;
                 is-code: root.preview-data.kind == "code";
+                is-json: root.editor-is-json;
+                can-reset: root.editor-can-reset;
+                transform-busy: root.transform-busy;
                 back => { root.go-back(); }
                 paste-edited(t) => { root.paste-edited(t); }
                 copy-edited(t) => { root.copy-edited(t); }
+                text-edited(t) => { root.editor-text-edited(t); }
+                transform(k) => { root.transform-editor(k); }
+                open-transform-menu => {
+                    root.active-overlay = root.active-overlay == "transform-menu" ? "" : "transform-menu";
+                }
+                reset-editor => { root.reset-editor(); }
             }
 
             // === INLINE SETTINGS ===
@@ -1494,6 +1516,21 @@ export component AppWindow inherits Window {
                 confirm => {
                     root.active-overlay = "";
                     root.confirm-clear-unpinned();
+                }
+            }
+
+            if root.active-overlay == "transform-menu": TransformMenuOverlay {
+                is-json: root.page == "editor" ? root.editor-is-json : root.preview-is-json;
+                select(k) => {
+                    root.active-overlay = "";
+                    if root.page == "editor" {
+                        root.transform-editor(k);
+                    } else {
+                        root.transform-clip(-1, k, false);
+                    }
+                }
+                dismiss => {
+                    root.active-overlay = "";
                 }
             }
         }

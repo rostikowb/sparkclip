@@ -4,7 +4,8 @@ use crate::app::format::{
 };
 use crate::app::runtime_policy::RuntimePolicy;
 use crate::app::workers::{
-    HotkeyUiEvent, PasteErrorMailbox, PasteFeedback, PasteMessage, PauseUiEvent,
+    HotkeyUiEvent, PasteErrorMailbox, PasteFeedback, PasteMessage, PauseUiEvent, TransformMailbox,
+    TransformTarget, TransformUiResult,
 };
 use crate::config::{resolve_startup_pause_state, AccentMode, Config, PauseState, ThemeMode};
 use crate::diagnostics;
@@ -15,7 +16,7 @@ use crate::storage::classifier::{parse_css_color, ClipKind};
 use crate::storage::db::{ClipRecord, ClipSummary, Database};
 use crate::storage::image_lifecycle::ImageLifecycle;
 use crate::storage::images::load_png_as_dib;
-use crate::transform::is_valid_json;
+use crate::transform::{apply_transform, is_valid_json, TransformKind};
 use crate::updater::{ReleaseInfo, CURRENT_VERSION};
 use crate::win32::clipboard::{
     current_clipboard_seq, mark_capture_boundary, write_dib, write_dib_if_ready, write_files,
@@ -300,6 +301,8 @@ pub struct Controller {
     pub shown_glyphs: Vec<PickerEntry>,
     pub picker_group_offsets: Vec<f32>,
     pub preview_item: Option<ClipRecord>,
+    pub editor_original_text: String,
+    pub editor_user_edited: bool,
     pub pending_focus_clip_id: Option<i64>,
 
     pub pending_undo: Option<ClipRecord>,
@@ -309,6 +312,7 @@ pub struct Controller {
     pub draft_limit: Option<usize>,
     pub draft_days: Option<u32>,
     pub ocr_seq: u64,
+    pub transform_seq: u64,
     pub paste_seq: Arc<AtomicU64>,
     pub hotkey_tx_seq: u64,
     pub pending_hotkey_tx: Option<PendingHotkeyTx>,
@@ -363,6 +367,8 @@ impl Controller {
             shown_glyphs: Vec::new(),
             picker_group_offsets: Vec::new(),
             preview_item: None,
+            editor_original_text: String::new(),
+            editor_user_edited: false,
             pending_focus_clip_id: None,
             pending_undo: None,
             pending_paste_error: None,
@@ -371,6 +377,7 @@ impl Controller {
             draft_limit: None,
             draft_days: None,
             ocr_seq: 0,
+            transform_seq: 0,
             paste_seq: Arc::new(AtomicU64::new(0)),
             hotkey_tx_seq: 0,
             pending_hotkey_tx: None,
@@ -1680,6 +1687,7 @@ impl Controller {
         self.apply_pending_retention_prune(app, None);
         self.ocr_seq = self.ocr_seq.wrapping_add(1);
         app.set_ocr_busy(false);
+        self.cancel_pending_transform(app);
         self.focus_timer.stop();
         self.trim_timer.stop();
         self.popup_visible = false;
@@ -1935,9 +1943,177 @@ impl Controller {
         }
     }
 
+    pub fn is_text_valid_json(text: &str) -> bool {
+        text.len() <= 512 * 1024 && is_valid_json(text)
+    }
+
+    pub fn cancel_pending_transform(&mut self, app: &AppWindow) {
+        self.transform_seq = self.transform_seq.wrapping_add(1);
+        app.set_transform_busy(false);
+    }
+
+    pub fn open_editor_with_working_copy(
+        &mut self,
+        app: &AppWindow,
+        original: String,
+        current: String,
+    ) {
+        self.cancel_pending_transform(app);
+        let can_reset = current != original;
+        let json_ok = Self::is_text_valid_json(&current);
+        self.editor_original_text = original;
+        self.editor_user_edited = false;
+        app.set_editor_text(current.into());
+        app.set_editor_can_reset(can_reset);
+        app.set_editor_is_json(json_ok);
+        app.set_page("editor".into());
+    }
+
+    pub fn reset_editor_to_original(&mut self, app: &AppWindow) {
+        self.cancel_pending_transform(app);
+        let original = self.editor_original_text.clone();
+        let json_ok = Self::is_text_valid_json(&original);
+        self.editor_user_edited = false;
+        app.set_editor_text(original.into());
+        app.set_editor_can_reset(false);
+        app.set_editor_is_json(json_ok);
+    }
+
+    pub fn start_transform(
+        &mut self,
+        app: &AppWindow,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+        transform_mailbox: &TransformMailbox,
+        src_text: String,
+        kind: TransformKind,
+        target: TransformTarget,
+    ) {
+        self.transform_seq = self.transform_seq.wrapping_add(1);
+        let req_seq = self.transform_seq;
+        if !kind.is_heavy_for(src_text.len()) {
+            app.set_transform_busy(false);
+            let output = apply_transform(&src_text, kind);
+            self.apply_transform_result(
+                TransformUiResult {
+                    req_seq,
+                    target,
+                    output,
+                },
+                app,
+                ctrl_rc,
+            );
+            return;
+        }
+
+        app.set_transform_busy(true);
+        let mailbox = Arc::clone(transform_mailbox);
+        let weak_done = app.as_weak();
+        std::thread::spawn(move || {
+            let output = apply_transform(&src_text, kind);
+            if let Ok(mut q) = mailbox.lock() {
+                q.push_back(TransformUiResult {
+                    req_seq,
+                    target,
+                    output,
+                });
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak_done.upgrade() {
+                    app.invoke_section_changed("__transform_done".into());
+                }
+            });
+        });
+    }
+
+    /// Pure stale-result check for async text transforms so stale background results
+    /// are discarded whenever a newer transform starts, the popup hides, the page changes,
+    /// or a different clip is previewed.
+    pub fn is_transform_result_current(
+        res_seq: u64,
+        current_seq: u64,
+        popup_visible: bool,
+        page: &str,
+        preview_clip_id: Option<i64>,
+        target: &TransformTarget,
+    ) -> bool {
+        if res_seq != current_seq || !popup_visible {
+            return false;
+        }
+        match target {
+            TransformTarget::PreviewToEditor { clip_id, .. } => {
+                page == "preview" && preview_clip_id == Some(*clip_id)
+            }
+            TransformTarget::EditorChain => page == "editor",
+            TransformTarget::ContextPaste => true,
+        }
+    }
+
+    pub fn apply_transform_result(
+        &mut self,
+        res: TransformUiResult,
+        app: &AppWindow,
+        ctrl_rc: &Rc<RefCell<Controller>>,
+    ) {
+        let page = app.get_page().to_string();
+        let preview_id = self.preview_item.as_ref().map(|r| r.id);
+        if !Self::is_transform_result_current(
+            res.req_seq,
+            self.transform_seq,
+            self.popup_visible,
+            &page,
+            preview_id,
+            &res.target,
+        ) {
+            return;
+        }
+        app.set_transform_busy(false);
+        match res.target {
+            TransformTarget::PreviewToEditor {
+                original_text,
+                clip_id: _,
+            } => {
+                match res.output {
+                    Some(transformed) => {
+                        self.open_editor_with_working_copy(app, original_text, transformed);
+                        let msg = self.config.lang.text().transform_applied;
+                        self.show_notice(app, msg, false, false, app.as_weak(), ctrl_rc);
+                    }
+                    None => {
+                        let msg = self.config.lang.text().transform_failed;
+                        self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+                    }
+                }
+            }
+            TransformTarget::EditorChain => {
+                match res.output {
+                    Some(transformed) => {
+                        let can_reset = transformed != self.editor_original_text;
+                        let json_ok = Self::is_text_valid_json(&transformed);
+                        app.set_editor_text(transformed.into());
+                        app.set_editor_can_reset(can_reset);
+                        app.set_editor_is_json(json_ok);
+                    }
+                    None => {
+                        let msg = self.config.lang.text().transform_failed;
+                        self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+                    }
+                }
+            }
+            TransformTarget::ContextPaste => {
+                if let Some(transformed) = res.output {
+                    self.paste_text_and_hide(app, &transformed, ctrl_rc);
+                } else {
+                    let msg = self.config.lang.text().transform_failed;
+                    self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+                }
+            }
+        }
+    }
+
     pub fn open_preview_for(&mut self, app: &AppWindow, rec: ClipRecord) {
         self.ocr_seq = self.ocr_seq.wrapping_add(1);
         app.set_ocr_busy(false);
+        self.cancel_pending_transform(app);
         self.view_mut().scroll_y = app.get_list_scroll_y();
         let lang = self.config.lang;
         let now = Database::now_secs();
@@ -1991,7 +2167,7 @@ impl Controller {
         });
         app.set_preview_is_json(
             matches!(rec.kind, ClipKind::Text | ClipKind::Code)
-                && is_valid_json(&rec.text_content),
+                && Self::is_text_valid_json(&rec.text_content),
         );
         app.set_ocr_busy(false);
         app.set_preview_image_fit(true);
@@ -2240,5 +2416,71 @@ mod tests {
         let timed = safe_mode_confirm_notice(Language::EN, PauseState::Until(until_ts));
         assert!(timed.contains(&expected_hhmm), "got {timed:?}");
         assert_ne!(timed, Language::EN.text().settings_confirmed);
+    }
+
+    #[test]
+    fn async_transform_discards_stale_seq_hidden_popup_page_and_clip_mismatch() {
+        let preview_target = TransformTarget::PreviewToEditor {
+            original_text: "orig".into(),
+            clip_id: 42,
+        };
+        assert!(Controller::is_transform_result_current(
+            5,
+            5,
+            true,
+            "preview",
+            Some(42),
+            &preview_target
+        ));
+        assert!(!Controller::is_transform_result_current(
+            4,
+            5,
+            true,
+            "preview",
+            Some(42),
+            &preview_target
+        ));
+        assert!(!Controller::is_transform_result_current(
+            5,
+            5,
+            false,
+            "preview",
+            Some(42),
+            &preview_target
+        ));
+        assert!(!Controller::is_transform_result_current(
+            5,
+            5,
+            true,
+            "list",
+            Some(42),
+            &preview_target
+        ));
+        assert!(!Controller::is_transform_result_current(
+            5,
+            5,
+            true,
+            "preview",
+            Some(99),
+            &preview_target
+        ));
+
+        let editor_target = TransformTarget::EditorChain;
+        assert!(Controller::is_transform_result_current(
+            7,
+            7,
+            true,
+            "editor",
+            Some(42),
+            &editor_target
+        ));
+        assert!(!Controller::is_transform_result_current(
+            7,
+            7,
+            true,
+            "preview",
+            Some(42),
+            &editor_target
+        ));
     }
 }

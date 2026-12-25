@@ -79,11 +79,39 @@ pub struct PauseUiEvent {
     pub source: PauseChangeSource,
 }
 
+#[derive(Debug, Clone)]
+pub enum TransformTarget {
+    PreviewToEditor {
+        original_text: String,
+        clip_id: i64,
+    },
+    EditorChain,
+    ContextPaste,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransformUiResult {
+    pub req_seq: u64,
+    pub target: TransformTarget,
+    pub output: Option<String>,
+}
+
 pub type OcrMailbox = Arc<Mutex<VecDeque<(u64, Result<String, String>, String)>>>;
+pub type TransformMailbox = Arc<Mutex<VecDeque<TransformUiResult>>>;
 pub type UpdateMailbox = Arc<Mutex<Option<(bool, Result<Option<ReleaseInfo>, String>)>>>;
 pub type PasteErrorMailbox = Arc<Mutex<VecDeque<PasteFeedback>>>;
 pub type HotkeyMailbox = Arc<Mutex<VecDeque<HotkeyUiEvent>>>;
 pub type PauseMailbox = Arc<Mutex<VecDeque<PauseUiEvent>>>;
+
+#[derive(Clone)]
+pub struct UiMailboxes {
+    pub ocr: OcrMailbox,
+    pub transform: TransformMailbox,
+    pub update: UpdateMailbox,
+    pub paste_error: PasteErrorMailbox,
+    pub hotkey: HotkeyMailbox,
+    pub pause: PauseMailbox,
+}
 
 struct ImageJob {
     dib_bytes: Vec<u8>,

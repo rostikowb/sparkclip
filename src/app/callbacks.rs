@@ -1,11 +1,13 @@
 use crate::app::controller::{latest_current_paste_feedback, parse_context_clip_id, Controller};
-use crate::app::workers::{HotkeyMailbox, OcrMailbox, PasteErrorMailbox, PauseMailbox, UpdateMailbox};
+use crate::app::workers::{
+    OcrMailbox, TransformMailbox, TransformTarget, UiMailboxes, UpdateMailbox,
+};
 use crate::config::{AccentMode, Config, MaterialMode, PauseState, ThemeMode, WindowPosition};
 use crate::diagnostics;
 use crate::i18n::Language;
 use crate::storage::classifier::ClipKind;
 use crate::storage::db::Database;
-use crate::transform::{apply_transform, TransformKind};
+use crate::transform::TransformKind;
 use crate::updater::{download_and_launch_update, fetch_latest_release};
 use crate::win32::clipboard::{current_clipboard_seq, write_text};
 use crate::win32::ocr::recognize_image_file;
@@ -35,38 +37,30 @@ pub struct UpdateTimers {
 pub fn register_all_callbacks(
     app: &AppWindow,
     ctrl: &Rc<RefCell<Controller>>,
-    ocr_mailbox: OcrMailbox,
-    update_mailbox: UpdateMailbox,
-    paste_error_mailbox: PasteErrorMailbox,
-    hotkey_mailbox: HotkeyMailbox,
-    pause_mailbox: PauseMailbox,
+    mailboxes: UiMailboxes,
 ) -> UpdateTimers {
-    register_window_and_section_callbacks(
-        app,
-        ctrl,
-        ocr_mailbox.clone(),
-        update_mailbox.clone(),
-        paste_error_mailbox,
-        hotkey_mailbox,
-        pause_mailbox,
-    );
+    register_window_and_section_callbacks(app, ctrl, mailboxes.clone());
     register_list_and_picker_callbacks(app, ctrl);
     register_clip_action_callbacks(app, ctrl);
-    register_preview_editor_and_tools_callbacks(app, ctrl, ocr_mailbox);
-    register_context_menu_callbacks(app, ctrl);
+    register_preview_editor_and_tools_callbacks(app, ctrl, mailboxes.ocr, mailboxes.transform.clone());
+    register_context_menu_callbacks(app, ctrl, mailboxes.transform);
     register_settings_callbacks(app, ctrl);
-    register_updater_and_diagnostics_callbacks(app, ctrl, update_mailbox)
+    register_updater_and_diagnostics_callbacks(app, ctrl, mailboxes.update)
 }
 
 fn register_window_and_section_callbacks(
     app: &AppWindow,
     ctrl: &Rc<RefCell<Controller>>,
-    ocr_mailbox: OcrMailbox,
-    update_mailbox: UpdateMailbox,
-    paste_error_mailbox: PasteErrorMailbox,
-    hotkey_mailbox: HotkeyMailbox,
-    pause_mailbox: PauseMailbox,
+    mailboxes: UiMailboxes,
 ) {
+    let UiMailboxes {
+        ocr: ocr_mailbox,
+        transform: transform_mailbox,
+        update: update_mailbox,
+        paste_error: paste_error_mailbox,
+        hotkey: hotkey_mailbox,
+        pause: pause_mailbox,
+    } = mailboxes;
     // Virtualized viewport scroll handler
     {
         let ctrl = Rc::clone(ctrl);
@@ -219,8 +213,7 @@ fn register_window_and_section_callbacks(
                                     let _ = d.insert_text(&text, &src_app);
                                 }
                                 c.reload_from_db();
-                                app.set_editor_text(text.into());
-                                app.set_page("editor".into());
+                                c.open_editor_with_working_copy(&app, text.clone(), text);
                                 let msg = if copied {
                                     c.config.lang.text().ocr_copied
                                 } else {
@@ -239,6 +232,17 @@ fn register_window_and_section_callbacks(
                                 c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                             }
                         }
+                    }
+                    return;
+                }
+                "__transform_done" => {
+                    let drained: Vec<_> = transform_mailbox
+                        .lock()
+                        .map(|mut q| q.drain(..).collect())
+                        .unwrap_or_default();
+                    let mut c = ctrl.borrow_mut();
+                    for res in drained {
+                        c.apply_transform_result(res, &app, &ctrl);
                     }
                     return;
                 }
@@ -294,6 +298,7 @@ fn register_window_and_section_callbacks(
                 c.view_mut().scroll_y = sy;
             }
             c.clear_notice(&app);
+            c.cancel_pending_transform(&app);
             c.section = s.to_string();
             app.set_page("list".into());
             c.render_current_section(&app);
@@ -731,6 +736,7 @@ fn register_preview_editor_and_tools_callbacks(
     app: &AppWindow,
     ctrl: &Rc<RefCell<Controller>>,
     ocr_mailbox: OcrMailbox,
+    transform_mailbox: TransformMailbox,
 ) {
     // Open Quick Preview (Space)
     {
@@ -756,14 +762,60 @@ fn register_preview_editor_and_tools_callbacks(
         let weak = app.as_weak();
         app.on_open_editor(move || {
             let Some(app) = weak.upgrade() else { return };
-            let text = ctrl
-                .borrow()
+            let mut c = ctrl.borrow_mut();
+            let text = c
                 .preview_item
                 .as_ref()
                 .map(|r| r.text_content.clone())
                 .unwrap_or_default();
-            app.set_editor_text(text.into());
-            app.set_page("editor".into());
+            c.open_editor_with_working_copy(&app, text.clone(), text);
+        });
+    }
+
+    // Track manual edits in working-copy editor
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_editor_text_edited(move |text| {
+            let Some(app) = weak.upgrade() else { return };
+            let mut c = ctrl.borrow_mut();
+            c.cancel_pending_transform(&app);
+            let s = text.as_str();
+            c.editor_user_edited = true;
+            app.set_editor_can_reset(s != c.editor_original_text);
+            app.set_editor_is_json(Controller::is_text_valid_json(s));
+        });
+    }
+
+    // Chain transforms sequentially on current Editor working copy (never mutates ClipRecord or clipboard)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        let tf_box = Arc::clone(&transform_mailbox);
+        app.on_transform_editor(move |kind_s| {
+            let Some(app) = weak.upgrade() else { return };
+            let Some(kind) = TransformKind::from_str(kind_s.as_str()) else {
+                return;
+            };
+            let current = app.get_editor_text().to_string();
+            ctrl.borrow_mut().start_transform(
+                &app,
+                &ctrl,
+                &tf_box,
+                current,
+                kind,
+                TransformTarget::EditorChain,
+            );
+        });
+    }
+
+    // Reset Editor working copy back to original text
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_reset_editor(move || {
+            let Some(app) = weak.upgrade() else { return };
+            ctrl.borrow_mut().reset_editor_to_original(&app);
         });
     }
 
@@ -858,7 +910,10 @@ fn register_preview_editor_and_tools_callbacks(
             let Some(app) = weak.upgrade() else { return };
             let cur = app.get_page().to_string();
             match cur.as_str() {
-                "editor" => app.set_page("preview".into()),
+                "editor" => {
+                    ctrl.borrow_mut().cancel_pending_transform(&app);
+                    app.set_page("preview".into());
+                }
                 "excluded" | "update" => {
                     ctrl.borrow().sync_settings_props(&app);
                     app.set_page("settings".into());
@@ -871,6 +926,7 @@ fn register_preview_editor_and_tools_callbacks(
                     let pending_focus = if cur == "preview" {
                         c.ocr_seq = c.ocr_seq.wrapping_add(1);
                         app.set_ocr_busy(false);
+                        c.cancel_pending_transform(&app);
                         c.pending_focus_clip_id.take()
                     } else {
                         None
@@ -1004,10 +1060,11 @@ fn register_preview_editor_and_tools_callbacks(
         });
     }
 
-    // Quick Text Transforms
+    // Quick Text Transforms (Preview -> Editor working copy, or direct paste)
     {
         let ctrl = Rc::clone(ctrl);
         let weak = app.as_weak();
+        let tf_box = Arc::clone(&transform_mailbox);
         app.on_transform_clip(move |idx, kind_s, paste_directly| {
             let Some(app) = weak.upgrade() else { return };
             let Some(kind) = TransformKind::from_str(kind_s.as_str()) else {
@@ -1016,40 +1073,38 @@ fn register_preview_editor_and_tools_callbacks(
             let src_opt = {
                 let c = ctrl.borrow();
                 if idx < 0 {
-                    c.preview_item.as_ref().map(|r| r.text_content.clone())
+                    c.preview_item
+                        .as_ref()
+                        .map(|r| (r.id, r.text_content.clone()))
                 } else {
                     c.shown_clips
                         .get(idx as usize)
                         .and_then(|s| c.load_full_record(s.id))
-                        .map(|r| r.text_content)
+                        .map(|r| (r.id, r.text_content))
                 }
             };
-            let Some(src_text) = src_opt else { return };
-            let Some(transformed) = apply_transform(&src_text, kind) else {
+            let Some((clip_id, src_text)) = src_opt else {
                 return;
             };
-
-            if paste_directly {
-                ctrl.borrow_mut()
-                    .paste_text_and_hide(&app, &transformed, &ctrl);
+            let target = if paste_directly {
+                TransformTarget::ContextPaste
             } else {
-                let mut c = ctrl.borrow_mut();
-                let _ = c.next_paste_seq();
-                let copied = write_text(&transformed).is_written();
-                app.set_editor_text(transformed.into());
-                app.set_page("editor".into());
-                let msg = if copied {
-                    c.config.lang.text().transform_copied
-                } else {
-                    c.config.lang.text().transform_copy_failed
-                };
-                c.show_notice(&app, msg, !copied, false, app.as_weak(), &ctrl);
-            }
+                TransformTarget::PreviewToEditor {
+                    original_text: src_text.clone(),
+                    clip_id,
+                }
+            };
+            ctrl.borrow_mut()
+                .start_transform(&app, &ctrl, &tf_box, src_text, kind, target);
         });
     }
 }
 
-fn register_context_menu_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) {
+fn register_context_menu_callbacks(
+    app: &AppWindow,
+    ctrl: &Rc<RefCell<Controller>>,
+    transform_mailbox: TransformMailbox,
+) {
     // Strictly ID-bound context menu actions: never narrow i64, never fall back to selected_index (R3-03).
     let ctrl = Rc::clone(ctrl);
     let weak = app.as_weak();
@@ -1120,11 +1175,15 @@ fn register_context_menu_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller
             && let Some(kind) = TransformKind::from_str(kind_s)
         {
             let src = ctrl.borrow().load_full_record(id).map(|r| r.text_content);
-            if let Some(text) = src
-                && let Some(transformed) = apply_transform(&text, kind)
-            {
-                ctrl.borrow_mut()
-                    .paste_text_and_hide(&app, &transformed, &ctrl);
+            if let Some(text) = src {
+                ctrl.borrow_mut().start_transform(
+                    &app,
+                    &ctrl,
+                    &transform_mailbox,
+                    text,
+                    kind,
+                    TransformTarget::ContextPaste,
+                );
             }
         }
     });
