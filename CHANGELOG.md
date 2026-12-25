@@ -2,7 +2,7 @@
 
 All notable changes to **SparkClip** are documented in this file.
 
-## [0.2.0] - 2026-12-25
+## [0.2.0] - 2026-12-26
 
 ### Highlights
 - **30 languages, up from 2.** SparkClip detects your Windows display language on first launch. You can change it in **Settings → Language**. Upgrading keeps your existing choice.
@@ -10,7 +10,7 @@ All notable changes to **SparkClip** are documented in this file.
 - **Structured Search Filters.** Narrow clipboard history right from the search box with `app:` (e.g. `app:"Visual Studio Code"`), `type:` (`text`, `image`, `code`, `url`, `color`, `file`), `is:pinned`, and `is:json`, combined with free text or SQLite Deep Search. Normal colons (`https://...`, `14:35`, `std::vec`) and quoted literals (`"is:pinned"`) stay plain text. *Note: `is:json` matches valid JSON clips up to 512 KiB.*
 - **Expanded Text Transforms & Editor Chaining.** Added **Remove duplicate lines**, **Remove empty lines**, **Sort lines A–Z / Z–A**, **Join lines**, `camelCase`, `PascalCase`, `snake_case`, `kebab-case`, **URL Encode / Decode**, and **JSON Minify**, alongside `Trim`, `UPPERCASE`, `lowercase`, and lossless **JSON Pretty**. Chain multiple transforms sequentially in the **Working-Copy Editor** with one-click **Reset**; large transforms run off the UI thread. *Note: line sorting uses a lightweight Unicode case-folded sort rather than full locale-specific collation.*
 - **Multilingual Windows OCR & Editor Re-Run.** Automatic OCR now prioritizes your SparkClip UI language, Windows display language, and English across installed Windows OCR packs with cross-script scoring. You can also choose any installed OCR language pack in the Editor and click **Recognize again** (with overwrite confirmation when you have edits). *Note: offline OCR uses Windows' built-in `Windows.Media.Ocr` engine and depends on the OS language packs installed on your system.*
-- **Offline QR Code Recognition in Quick Preview.** Opening a screenshot in **Quick preview** (`Space`) silently scans for QR codes in the background (zero scanning on capture, 0% idle CPU/RAM, 100% offline). When no QR code is present, the UI stays unchanged; when found, a compact contextual bar appears with smart actions: **Open** + **Copy** for safe `http://` / `https://` links (non-web schemes are never auto-launched), parsed SSID + **Copy password** (or **Copy** for open networks) for Wi-Fi QR codes, and **Copy** / **Paste** for plain text and redacted `otpauth://` 2FA codes. Decoded QR payloads are never auto-inserted into `history.db`, secrets mark Windows privacy clipboard formats and capture boundaries, and **Extract text** (OCR) falls back cleanly to decoded QR content when Windows OCR finds no text.
+- **Offline QR Code Recognition in Quick Preview.** Opening a screenshot in **Quick preview** (`Space`) silently scans for QR codes in the background (zero scanning on capture, 0% idle CPU/RAM, 100% offline). When no QR code is present, the UI stays unchanged; when found, a compact contextual bar appears with smart actions: **Open** + **Copy** for safe `http://` / `https://` links (non-web schemes are never auto-launched), parsed SSID + **Copy password** (or **Copy** for open networks) for Wi-Fi QR codes, and **Copy** / **Paste** for plain text and redacted `otpauth://` 2FA codes. Decoded QR payloads are never auto-inserted into `history.db`, secrets mark Windows privacy clipboard formats (including `CanUploadToCloudClipboard`) and capture boundaries, and **Extract text** (OCR) falls back cleanly to non-sensitive decoded QR content when Windows OCR finds no text (secrets such as Wi-Fi passwords and `otpauth://` stay restricted to Quick Preview's privacy-marked actions).
 - **Timed Pause Recording.** Pause clipboard capture for **5m**, **15m**, **30m**, **1h**, or **Until I resume** from the More menu (`F10`) or system tray. Shows the local resume time (`HH:MM`), persists across restarts, and resumes automatically when the timer expires.
 - **Shortcut Dropdown & Safe Conflict Recovery.** Choose between `Win+V`, `Alt+V`, `Ctrl+Shift+V`, and `Ctrl + Backtick` in **Settings → Shortcut**. Hotkey switches run asynchronously with automatic rollback and an actionable warning if another app already uses the shortcut.
 - **Move to top after use.** Choose which clips move to the top when you paste or copy them: **Off**, **Unpinned**, or **All**. New installs default to **Unpinned**. Upgrades default to **Off** to preserve your `1–9` quick-paste order.
@@ -23,9 +23,12 @@ All notable changes to **SparkClip** are documented in this file.
 - The Inno Setup installer now supports 16 languages, with separate options for Brazilian and European Portuguese.
 - Contributors can add a language with one file in `locales/`. Automated checks flag missing translations and placeholders.
 
+### Reliability
+- **Auto-Paste Across Native GPU Apps & Non-Latin Layouts:** `SendInput` paste synthesis now sends `VK_LCONTROL` with target-layout hardware scan codes resolved via `MapVirtualKeyExW` and a brief modifier hold, ensuring reliable `Ctrl+V` pasting into custom Win32/GPU frameworks and non-Latin keyboard layouts.
+
 ### Safety & Release Checks
 - **Safe Mode:** With existing clipboard history, SparkClip now checks that a minimal settings file matches what the installer writes before allowing recording or automatic cleanup.
-- **VirusTotal:** When enabled, the release workflow checks the portable EXE and both installers before publication. It blocks the release if any file exceeds its detection threshold.
+- **VirusTotal:** When enabled, the release workflow checks the portable EXE and both installers before publication. It blocks the release if any file exceeds its detection threshold or triggers a Microsoft Defender detection, and reports all flagged vendors in the workflow summary.
 
 Thanks to @qiushui95 for Simplified Chinese, Windows language detection, and the new shortcut (#2), as well as the history ordering option (#3, #4).
 
