@@ -4,9 +4,9 @@
     [int]$MaxExeMalicious = 2,
     [int]$MaxMsiMalicious = 2,
     [int]$MaxSetupMalicious = 6,
-    [string[]]$BlockedVendors = @("Microsoft"),
     [int]$PollIntervalSec = 20,
     [int]$TimeoutSec = 360,
+    [string[]]$BlockedVendors = @("Microsoft"),
     [string]$ApiBaseUrl = "https://www.virustotal.com/api/v3",
     [int]$RateLimitSec = 16
 )
@@ -18,22 +18,26 @@ if ([string]::IsNullOrWhiteSpace($apiKey)) {
     Write-Host "VT_API_KEY is not set (e.g. fork PR) — skipping VirusTotal scan."
     exit 0
 }
+$apiKey = $apiKey.Trim()
 
 $apiBase = $ApiBaseUrl.TrimEnd('/')
 $headers = @{ "x-apikey" = $apiKey }
 $script:LastRequestAt = [DateTime]::MinValue
 
 $blockedVendorList = @()
+$blockedVendorSet = @()
 foreach ($rawVendor in $BlockedVendors) {
     if ([string]::IsNullOrWhiteSpace($rawVendor)) { continue }
     foreach ($part in ($rawVendor -split ',')) {
         $v = $part.Trim()
-        if (-not [string]::IsNullOrWhiteSpace($v)) {
+        if ([string]::IsNullOrWhiteSpace($v)) { continue }
+        $vLower = $v.ToLowerInvariant()
+        if ($blockedVendorSet -notcontains $vLower) {
+            $blockedVendorSet += $vLower
             $blockedVendorList += $v
         }
     }
 }
-$blockedVendorSet = @($blockedVendorList | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
 
 function Wait-VtRateLimit {
     # Free public API allows 4 requests / minute (1 request every 15s -> use 16s for safety)
@@ -184,17 +188,26 @@ function Format-MarkdownCell([string]$Text) {
 
 # Expand any comma-separated or wildcard paths passed in (supports both -File and &)
 $resolvedFiles = @()
+$seenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($raw in $Files) {
+    if ([string]::IsNullOrWhiteSpace($raw)) { continue }
     foreach ($part in ($raw -split ',')) {
         $pattern = $part.Trim().Trim('"').Trim("'")
         if ([string]::IsNullOrWhiteSpace($pattern)) { continue }
-        $matches = Get-Item -Path $pattern -ErrorAction SilentlyContinue
-        if ($matches) {
-            $resolvedFiles += $matches
+        $matchedItems = @(Get-Item -Path $pattern -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })
+        if ($matchedItems.Count -gt 0) {
+            foreach ($matched in $matchedItems) {
+                if ($seenPaths.Add($matched.FullName)) {
+                    $resolvedFiles += $matched
+                }
+            }
         } else {
             throw "File not found for VirusTotal scan: $pattern"
         }
     }
+}
+if ($resolvedFiles.Count -eq 0) {
+    throw "No files resolved for VirusTotal scan."
 }
 
 $rows = @()
@@ -229,9 +242,15 @@ foreach ($item in $resolvedFiles) {
         Write-Host "  Uploaded (analysis id: $analysisId). Polling until complete..."
         $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
         while ([DateTime]::UtcNow -lt $deadline) {
-            Start-Sleep -Seconds $PollIntervalSec
+            if ($PollIntervalSec -gt 0) {
+                Start-Sleep -Seconds $PollIntervalSec
+            }
             $analysis = Invoke-VtGet "$apiBase/analyses/$analysisId"
-            $st = $analysis.data.attributes.status
+            $st = if ($null -ne $analysis -and $null -ne $analysis.data -and $null -ne $analysis.data.attributes) {
+                $analysis.data.attributes.status
+            } else {
+                $null
+            }
             Write-Host "  Status: $st"
             if ($st -eq "completed") {
                 $stats = $analysis.data.attributes.stats
@@ -245,20 +264,20 @@ foreach ($item in $resolvedFiles) {
     }
 
     $detections = @(Get-VtDetections $resultsObj)
+    $maliciousDetections = @($detections | Where-Object { $_.Category -eq "malicious" })
     $mal = [int]$stats.malicious
     $susp = [int]$stats.suspicious
     $total = $mal + $susp + [int]$stats.undetected + [int]$stats.harmless
 
-    $blockedHits = @($detections | Where-Object {
-        $_.Category -eq "malicious" -and (
-            ($blockedVendorSet -contains $_.Vendor.ToLowerInvariant()) -or
-            ($blockedVendorSet -contains $_.Key.ToLowerInvariant())
-        )
+    $blockedHits = @($maliciousDetections | Where-Object {
+        ($blockedVendorSet -contains $_.Vendor.ToLowerInvariant()) -or
+        ($blockedVendorSet -contains $_.Key.ToLowerInvariant())
     })
 
+    $blockedUnverifiable = ($blockedVendorSet.Count -gt 0) -and ($mal -gt 0) -and ($null -eq $resultsObj -or $maliciousDetections.Count -lt $mal)
     $budgetExceeded = ($mal -gt $limit)
     $blockedTriggered = ($blockedHits.Count -gt 0)
-    $status = if ($budgetExceeded -or $blockedTriggered) { "FAIL" } else { "PASS" }
+    $status = if ($budgetExceeded -or $blockedTriggered -or $blockedUnverifiable) { "FAIL" } else { "PASS" }
 
     if ($detections.Count -gt 0) {
         $vendorsText = ($detections | ForEach-Object { $_.Label }) -join ", "
@@ -288,6 +307,9 @@ foreach ($item in $resolvedFiles) {
     if ($blockedTriggered) {
         $blockedText = ($blockedHits | ForEach-Object { "$($_.Vendor): $($_.Result)" }) -join ", "
         $failures += "${name}: blocked vendor malicious detection ($blockedText)"
+    }
+    if ($blockedUnverifiable) {
+        $failures += "${name}: cannot verify blocked vendor(s) ($($blockedVendorList -join ', ')) because VirusTotal reported ${mal} malicious hit(s) with only $($maliciousDetections.Count) per-engine malicious detail(s)"
     }
 
     $rows += "| ``$name`` | **${mal} / ${total}** | <= ${limit} | ${status} | $(Format-MarkdownCell $vendorsText) | [Report]($vtUrl) |"
