@@ -1,6 +1,7 @@
 use crate::app::runtime_policy::{RetentionPolicy, RuntimePolicy};
 use crate::config::{Config, PauseState};
 use crate::i18n::Language;
+use crate::qr::DecodedQr;
 use crate::storage::db::Database;
 use crate::storage::image_lifecycle::ImageLifecycle;
 use crate::storage::images::{
@@ -116,9 +117,18 @@ pub struct OcrUiResult {
     pub requested_lang: String,
     pub is_rerun: bool,
     pub output: OcrRunOutput,
+    pub qr_fallback: Option<DecodedQr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QrUiResult {
+    pub req_seq: u64,
+    pub clip_id: i64,
+    pub decoded: Option<DecodedQr>,
 }
 
 pub type OcrMailbox = Arc<Mutex<VecDeque<OcrUiResult>>>;
+pub type QrMailbox = Arc<Mutex<VecDeque<QrUiResult>>>;
 pub type TransformMailbox = Arc<Mutex<VecDeque<TransformUiResult>>>;
 pub type UpdateMailbox = Arc<Mutex<Option<(bool, Result<Option<ReleaseInfo>, String>)>>>;
 pub type PasteErrorMailbox = Arc<Mutex<VecDeque<PasteFeedback>>>;
@@ -128,6 +138,7 @@ pub type PauseMailbox = Arc<Mutex<VecDeque<PauseUiEvent>>>;
 #[derive(Clone)]
 pub struct UiMailboxes {
     pub ocr: OcrMailbox,
+    pub qr: QrMailbox,
     pub transform: TransformMailbox,
     pub update: UpdateMailbox,
     pub paste_error: PasteErrorMailbox,

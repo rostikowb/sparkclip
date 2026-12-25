@@ -1,5 +1,6 @@
 use crate::win32::privacy::{
     clipboard_source_app_info, is_app_excluded, is_open_clipboard_sensitive,
+    mark_open_clipboard_sensitive,
 };
 use crate::win32::service::service_hwnd;
 use std::ffi::c_void;
@@ -339,7 +340,18 @@ pub(crate) fn guarded_write_still_valid(
 }
 
 pub fn write_text(text: &str) -> ClipboardWriteOutcome {
-    write_text_inner(text, None, || true)
+    write_text_inner(text, None, false, || true)
+}
+
+/// Writes sensitive text (such as a Wi-Fi password or `otpauth://` 2FA URI) to the clipboard,
+/// attaching Windows' `ExcludeClipboardContentFromMonitorProcessing` & `CanIncludeInClipboardHistory=0`
+/// markers and advancing SparkClip's capture boundary so secrets are never silently recorded.
+pub fn write_sensitive_text(text: &str) -> ClipboardWriteOutcome {
+    let outcome = write_text_inner(text, None, true, || true);
+    if let ClipboardWriteOutcome::Written(seq) = outcome {
+        mark_capture_boundary(seq);
+    }
+    outcome
 }
 
 /// Writes text ONLY if `is_still_current()` remains true AND the clipboard sequence
@@ -349,12 +361,13 @@ pub fn write_text_if_ready(
     expected_seq: u32,
     is_still_current: impl Fn() -> bool,
 ) -> ClipboardWriteOutcome {
-    write_text_inner(text, Some(expected_seq), is_still_current)
+    write_text_inner(text, Some(expected_seq), false, is_still_current)
 }
 
 fn write_text_inner(
     text: &str,
     expected_seq: Option<u32>,
+    sensitive: bool,
     is_still_current: impl Fn() -> bool,
 ) -> ClipboardWriteOutcome {
     let _write_lock = CLIPBOARD_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -389,6 +402,9 @@ fn write_text_inner(
                         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                         let _ = GlobalUnlock(hmem);
                         if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_ok() {
+                            if sensitive {
+                                mark_open_clipboard_sensitive();
+                            }
                             Some(GetClipboardSequenceNumber())
                         } else {
                             let _ = GlobalFree(Some(hmem));

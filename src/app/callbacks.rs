@@ -54,6 +54,7 @@ fn register_window_and_section_callbacks(
 ) {
     let UiMailboxes {
         ocr: ocr_mailbox,
+        qr: qr_mailbox,
         transform: transform_mailbox,
         update: update_mailbox,
         paste_error: paste_error_mailbox,
@@ -195,6 +196,17 @@ fn register_window_and_section_callbacks(
                     let mut c = ctrl.borrow_mut();
                     for res in drained {
                         c.handle_ocr_ui_result(res, &app, &ctrl);
+                    }
+                    return;
+                }
+                "__qr_done" => {
+                    let drained: Vec<_> = qr_mailbox
+                        .lock()
+                        .map(|mut q| q.drain(..).collect())
+                        .unwrap_or_default();
+                    let mut c = ctrl.borrow_mut();
+                    for res in drained {
+                        c.handle_qr_ui_result(res, &app);
                     }
                     return;
                 }
@@ -610,6 +622,7 @@ fn register_clip_action_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>
                 c.reload_from_db();
                 if app.get_page().as_str() == "preview" {
                     c.clear_editor_ocr_state(&app);
+                    c.clear_preview_qr(&app);
                     c.preview_item = None;
                     c.pending_focus_clip_id = None;
                     app.set_page("list".into());
@@ -909,6 +922,7 @@ fn register_preview_editor_and_tools_callbacks(
                     let pending_focus = if cur == "preview" {
                         c.ocr_seq = c.ocr_seq.wrapping_add(1);
                         app.set_ocr_busy(false);
+                        c.clear_preview_qr(&app);
                         c.cancel_pending_transform(&app);
                         c.pending_focus_clip_id.take()
                     } else {
@@ -982,6 +996,11 @@ fn register_preview_editor_and_tools_callbacks(
                     &windows_lang,
                     None,
                 );
+                let qr_fallback = if output.result.as_ref().is_err_and(|e| e == "no_text") {
+                    crate::qr::decode_qr_from_image_path(&img_path)
+                } else {
+                    None
+                };
                 if let Ok(mut q) = mailbox.lock() {
                     q.push_back(OcrUiResult {
                         req_seq,
@@ -991,6 +1010,7 @@ fn register_preview_editor_and_tools_callbacks(
                         requested_lang: String::new(),
                         is_rerun: false,
                         output,
+                        qr_fallback,
                     });
                 }
                 let _ = slint::invoke_from_event_loop(move || {
@@ -999,6 +1019,40 @@ fn register_preview_editor_and_tools_callbacks(
                     }
                 });
             });
+        });
+    }
+
+    // Contextual QR code actions in Quick Preview (safe URL open / privacy-safe copy & paste)
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_qr_open(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let url_opt = ctrl
+                .borrow()
+                .current_preview_qr()
+                .and_then(|qr| qr.safe_open_url())
+                .map(str::to_string);
+            if let Some(url) = url_opt {
+                ctrl.borrow_mut().hide_popup_window(&app);
+                open_shell_path(&url);
+            }
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_qr_copy(move || {
+            let Some(app) = weak.upgrade() else { return };
+            ctrl.borrow_mut().copy_preview_qr(&app, &ctrl);
+        });
+    }
+    {
+        let ctrl = Rc::clone(ctrl);
+        let weak = app.as_weak();
+        app.on_qr_paste(move || {
+            let Some(app) = weak.upgrade() else { return };
+            ctrl.borrow_mut().paste_preview_qr(&app, &ctrl);
         });
     }
 
@@ -1090,6 +1144,7 @@ fn register_preview_editor_and_tools_callbacks(
                         requested_lang,
                         is_rerun: true,
                         output,
+                        qr_fallback: None,
                     });
                 }
                 let _ = slint::invoke_from_event_loop(move || {

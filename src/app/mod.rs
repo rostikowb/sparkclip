@@ -9,7 +9,7 @@ use crate::app::controller::Controller;
 use crate::app::runtime_policy::RuntimePolicy;
 use crate::app::workers::{
     spawn_search_norm_backfill_worker, start_workers, HotkeyMailbox, OcrMailbox,
-    PasteErrorMailbox, PauseMailbox, TransformMailbox, UiMailboxes, UpdateMailbox,
+    PasteErrorMailbox, PauseMailbox, QrMailbox, TransformMailbox, UiMailboxes, UpdateMailbox,
 };
 use crate::config::{resolve_startup_pause_state, Config, PauseState, WindowPosition};
 use crate::i18n;
@@ -87,6 +87,7 @@ pub fn run_app(
     let app = AppWindow::new()?;
 
     let ocr_mailbox: OcrMailbox = Arc::new(Mutex::new(VecDeque::new()));
+    let qr_mailbox: QrMailbox = Arc::new(Mutex::new(VecDeque::new()));
     let transform_mailbox: TransformMailbox = Arc::new(Mutex::new(VecDeque::new()));
     let update_mailbox: UpdateMailbox = Arc::new(Mutex::new(None));
     let paste_error_mailbox: PasteErrorMailbox = Arc::new(Mutex::new(VecDeque::new()));
@@ -110,6 +111,7 @@ pub fn run_app(
         policy,
         lifecycle,
         Arc::clone(&paste_error_mailbox),
+        Arc::clone(&qr_mailbox),
     )));
 
     // Configure HWND immediately (no D3D11 allocation until first visible frame)
@@ -138,6 +140,7 @@ pub fn run_app(
         &ctrl,
         UiMailboxes {
             ocr: ocr_mailbox,
+            qr: qr_mailbox,
             transform: transform_mailbox,
             update: update_mailbox,
             paste_error: paste_error_mailbox,

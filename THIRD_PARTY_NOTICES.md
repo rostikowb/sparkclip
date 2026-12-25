@@ -259,6 +259,35 @@ the following restrictions:
 
 ---
 
+## 6b. ISC-Licensed Rust Crates
+### `rqrr 0.11.0` ((MIT OR Apache-2.0) AND ISC)
+- Repository: https://github.com/WanzenBug/rqrr
+- Additional MIT notice: Copyright 2019 Moritz Wanzenböck <moritz@wanzenbug.xyz>
+
+```text
+quirc -- QR-code recognition library
+Copyright (C) 2010-2012 Daniel Beer <dlbeer@gmail.com>
+
+ISC License
+===========
+
+Permission to use, copy, modify, and/or distribute this software for
+any purpose with or without fee is hereby granted, provided that the
+above copyright notice and this permission notice appear in all
+copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
+WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+```
+
+---
+
 ## 7. MIT-Licensed Rust Crates (Verbatim Notices)
 ### `rusqlite 0.44.0` & `libsqlite3-sys` (with bundled SQLite in the Public Domain)
 
@@ -298,6 +327,7 @@ Each crate below is distributed under the MIT License (same permission notice an
 - **`imagesize 0.15.0`** — Copyright (c) 2017 Maiddog
 - **`libm 0.2.16`** — Copyright (c) 2018 Jorge Aparicio; Copyright © 2005-2020 Rich Felker, et al.; Copyright © 1993,2004 Sun Microsystems; Copyright © 2003-2011 David Schultz; Copyright © 2003-2009 Steven G. Kargl; Copyright © 2003-2009 Bruce D. Evans; Copyright © 2008 Stephen L. Moshier; Copyright © 2017-2018 Arm Limited
 - **`libsqlite3-sys 0.41.0`** — Copyright (c) 2014 The rusqlite developers
+- **`lru 0.18.5`** — Copyright (c) 2016 Jerome Froelich
 - **`memoffset 0.9.1`** — Copyright (c) 2017 Gilad Naaman
 - **`parley_emoji 0.12.0`** — Copyright 2020 the Parley Authors; Copyright (c) 2026 Christian Hansen <chansen@cpan.org>
 - **`pico-args 0.5.0`** — Copyright (c) 2019 Yevhenii Reizner
@@ -565,6 +595,8 @@ Apache License
 | `font-types` | `0.12.7` | `MIT OR Apache-2.0` |
 | `fontdb` | `0.24.0` | `MIT` |
 | `fontique` | `0.12.0` | `Apache-2.0 OR MIT` |
+| `g2p` | `1.2.2` | `MIT/Apache-2.0` |
+| `g2poly` | `1.2.2` | `MIT/Apache-2.0` |
 | `generic-array` | `0.14.7` | `MIT` |
 | `gif` | `0.14.2` | `MIT OR Apache-2.0` |
 | `harfrust` | `0.12.0` | `MIT` |
@@ -600,6 +632,7 @@ Apache License
 | `linebender_resource_handle` | `0.1.1` | `Apache-2.0 OR MIT` |
 | `litemap` | `0.8.3` | `Unicode-3.0` |
 | `log` | `0.4.35` | `MIT OR Apache-2.0` |
+| `lru` | `0.18.5` | `MIT` |
 | `lyon_algorithms` | `1.0.22` | `MIT OR Apache-2.0` |
 | `lyon_extra` | `1.1.0` | `MIT OR Apache-2.0` |
 | `lyon_geom` | `1.0.20` | `MIT OR Apache-2.0` |
@@ -632,6 +665,7 @@ Apache License
 | `resvg` | `0.49.0` | `Apache-2.0 OR MIT` |
 | `rgb` | `0.8.53` | `MIT` |
 | `roxmltree` | `0.21.3` | `MIT OR Apache-2.0` |
+| `rqrr` | `0.11.0` | `(MIT OR Apache-2.0) AND ISC` |
 | `rusqlite` | `0.44.0` | `MIT` |
 | `scopeguard` | `1.2.0` | `MIT OR Apache-2.0` |
 | `serde` | `1.0.230` | `MIT OR Apache-2.0` |

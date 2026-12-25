@@ -5,7 +5,7 @@ use crate::app::format::{
 use crate::app::runtime_policy::RuntimePolicy;
 use crate::app::workers::{
     HotkeyUiEvent, OcrUiResult, PasteErrorMailbox, PasteFeedback, PasteMessage, PauseUiEvent,
-    TransformMailbox, TransformTarget, TransformUiResult,
+    QrMailbox, QrUiResult, TransformMailbox, TransformTarget, TransformUiResult,
 };
 use crate::config::{
     detect_system_locale_tag, resolve_startup_pause_state, AccentMode, Config, PauseState,
@@ -13,6 +13,7 @@ use crate::config::{
 };
 use crate::diagnostics;
 use crate::i18n::Language;
+use crate::qr::{decode_qr_from_image_path, DecodedQr, QrKind};
 use crate::search::catalog::{find_glyph, GlyphGroup, GlyphItem, EMOJI_GROUPS, SYMBOL_GROUPS};
 use crate::search::fuzzy::{match_score, normalize};
 use crate::search::query::parse_search_query;
@@ -27,7 +28,7 @@ use crate::transform::{
 use crate::updater::{ReleaseInfo, CURRENT_VERSION};
 use crate::win32::clipboard::{
     current_clipboard_seq, mark_capture_boundary, write_dib, write_dib_if_ready, write_files,
-    write_text, write_text_if_ready, ClipboardWriteOutcome,
+    write_sensitive_text, write_text, write_text_if_ready, ClipboardWriteOutcome,
 };
 use crate::win32::dcomp_backend;
 use crate::win32::ocr::OcrLanguageInfo;
@@ -479,6 +480,7 @@ pub struct Controller {
     pub policy: RuntimePolicy,
     pub lifecycle: ImageLifecycle,
     pub paste_error_mailbox: PasteErrorMailbox,
+    pub qr_mailbox: QrMailbox,
 
     pub hwnd: isize,
     pub prev_hwnd: isize,
@@ -496,6 +498,7 @@ pub struct Controller {
     pub shown_glyphs: Vec<PickerEntry>,
     pub picker_group_offsets: Vec<f32>,
     pub preview_item: Option<ClipRecord>,
+    pub preview_qr: Option<(i64, DecodedQr)>,
     pub editor_original_text: String,
     pub editor_user_edited: bool,
     pub editor_ocr_clip_id: Option<i64>,
@@ -511,6 +514,7 @@ pub struct Controller {
     pub draft_limit: Option<usize>,
     pub draft_days: Option<u32>,
     pub ocr_seq: u64,
+    pub qr_seq: u64,
     pub transform_seq: u64,
     pub paste_seq: Arc<AtomicU64>,
     pub hotkey_tx_seq: u64,
@@ -534,6 +538,7 @@ impl Controller {
         policy: RuntimePolicy,
         lifecycle: ImageLifecycle,
         paste_error_mailbox: PasteErrorMailbox,
+        qr_mailbox: QrMailbox,
     ) -> Self {
         let mut views = HashMap::new();
         for s in ["history", "pinned", "emoji", "symbols"] {
@@ -552,6 +557,7 @@ impl Controller {
             policy,
             lifecycle,
             paste_error_mailbox,
+            qr_mailbox,
             hwnd: 0,
             prev_hwnd: 0,
             popup_visible: false,
@@ -567,6 +573,7 @@ impl Controller {
             shown_glyphs: Vec::new(),
             picker_group_offsets: Vec::new(),
             preview_item: None,
+            preview_qr: None,
             editor_original_text: String::new(),
             editor_user_edited: false,
             editor_ocr_clip_id: None,
@@ -581,6 +588,7 @@ impl Controller {
             draft_limit: None,
             draft_days: None,
             ocr_seq: 0,
+            qr_seq: 0,
             transform_seq: 0,
             paste_seq: Arc::new(AtomicU64::new(0)),
             hotkey_tx_seq: 0,
@@ -1950,6 +1958,7 @@ impl Controller {
         }
         self.section = target_section.to_string();
         self.preview_item = None;
+        self.clear_preview_qr(app);
         self.pending_focus_clip_id = None;
         self.cancel_pending_transform(app);
         self.clear_notice(app);
@@ -2001,6 +2010,7 @@ impl Controller {
     pub fn hide_popup_window(&mut self, app: &AppWindow) {
         self.apply_pending_retention_prune(app, None);
         self.clear_editor_ocr_state(app);
+        self.clear_preview_qr(app);
         self.cancel_pending_transform(app);
         self.focus_timer.stop();
         self.trim_timer.stop();
@@ -2505,6 +2515,192 @@ impl Controller {
         app.set_ocr_busy(false);
     }
 
+    pub fn clear_preview_qr(&mut self, app: &AppWindow) {
+        self.qr_seq = self.qr_seq.wrapping_add(1);
+        self.preview_qr = None;
+        app.set_qr_detected(false);
+        app.set_qr_kind(SharedString::default());
+        app.set_qr_badge(SharedString::default());
+        app.set_qr_preview(SharedString::default());
+    }
+
+    pub fn should_accept_qr_result(
+        res_seq: u64,
+        current_seq: u64,
+        popup_visible: bool,
+        page: &str,
+        res_clip_id: i64,
+        preview_clip_id: Option<i64>,
+    ) -> bool {
+        res_seq == current_seq
+            && popup_visible
+            && page == "preview"
+            && preview_clip_id == Some(res_clip_id)
+    }
+
+    pub fn qr_badge_label(decoded: &DecodedQr, lang: Language) -> &'static str {
+        let t = lang.text();
+        match &decoded.kind {
+            QrKind::Url(_) => t.qr_badge_url,
+            QrKind::Wifi(_) => t.qr_badge_wifi,
+            QrKind::OtpAuth { .. } => t.qr_badge_otp,
+            QrKind::Text => t.qr_badge_text,
+        }
+    }
+
+    /// Applies an async QR scan result for the currently previewed image.
+    /// Strictly read-only: NEVER inserts decoded QR content into SQLite `history.db`.
+    pub fn handle_qr_ui_result(&mut self, res: QrUiResult, app: &AppWindow) {
+        let page = app.get_page().to_string();
+        let preview_clip_id = self.preview_item.as_ref().map(|r| r.id);
+        if !Self::should_accept_qr_result(
+            res.req_seq,
+            self.qr_seq,
+            self.popup_visible,
+            &page,
+            res.clip_id,
+            preview_clip_id,
+        ) {
+            return;
+        }
+        match res.decoded {
+            Some(decoded) => {
+                app.set_qr_kind(decoded.ui_kind().into());
+                app.set_qr_badge(Self::qr_badge_label(&decoded, self.config.lang).into());
+                app.set_qr_preview(decoded.preview_text().into());
+                app.set_qr_detected(true);
+                self.preview_qr = Some((res.clip_id, decoded));
+            }
+            None => {
+                self.preview_qr = None;
+                app.set_qr_detected(false);
+                app.set_qr_kind(SharedString::default());
+                app.set_qr_badge(SharedString::default());
+                app.set_qr_preview(SharedString::default());
+            }
+        }
+    }
+
+    pub fn current_preview_qr(&self) -> Option<&DecodedQr> {
+        let preview_id = self.preview_item.as_ref()?.id;
+        let (clip_id, qr) = self.preview_qr.as_ref()?;
+        (*clip_id == preview_id).then_some(qr)
+    }
+
+    /// Writes a QR payload to the clipboard while marking the capture boundary (and
+    /// Windows sensitive-clipboard markers for Wi-Fi passwords / `otpauth://` URIs) so
+    /// QR secrets are never silently recorded back into SQLite clipboard history.
+    fn write_qr_payload_to_clipboard(&mut self, payload: &str, sensitive: bool) -> ClipboardWriteOutcome {
+        let _ = self.next_paste_seq();
+        if sensitive {
+            write_sensitive_text(payload)
+        } else {
+            let out = write_text(payload);
+            if let ClipboardWriteOutcome::Written(seq) = out {
+                mark_capture_boundary(seq);
+            }
+            out
+        }
+    }
+
+    pub fn copy_preview_qr(&mut self, app: &AppWindow, ctrl_rc: &Rc<RefCell<Controller>>) {
+        let Some((payload, sensitive, is_wifi_pass)) = self.current_preview_qr().map(|qr| {
+            (
+                qr.copy_payload().to_string(),
+                qr.is_sensitive(),
+                matches!(&qr.kind, QrKind::Wifi(w) if w.password.is_some()),
+            )
+        }) else {
+            return;
+        };
+        let ok = self
+            .write_qr_payload_to_clipboard(&payload, sensitive)
+            .is_written();
+        let t = self.config.lang.text();
+        let msg = if ok {
+            if is_wifi_pass {
+                t.qr_password_copied
+            } else {
+                t.qr_copied
+            }
+        } else {
+            t.copy_failed
+        };
+        self.show_notice(app, msg, !ok, false, app.as_weak(), ctrl_rc);
+    }
+
+    pub fn paste_preview_qr(&mut self, app: &AppWindow, ctrl_rc: &Rc<RefCell<Controller>>) {
+        let Some((payload, sensitive)) = self
+            .current_preview_qr()
+            .map(|qr| (qr.copy_payload().to_string(), qr.is_sensitive()))
+        else {
+            return;
+        };
+        self.cancel_pending_transform(app);
+        let prev = self.prev_hwnd;
+        let outcome = self.write_qr_payload_to_clipboard(&payload, sensitive);
+        let my_paste_seq = self.paste_seq.load(Ordering::SeqCst);
+        match outcome {
+            ClipboardWriteOutcome::Written(seq) => {
+                self.hide_popup_window(app);
+                self.spawn_paste_into_window(prev, seq, my_paste_seq, app.as_weak());
+            }
+            ClipboardWriteOutcome::Failed => {
+                let msg = self.config.lang.text().clipboard_copy_failed;
+                self.show_notice(app, msg, true, false, app.as_weak(), ctrl_rc);
+            }
+            ClipboardWriteOutcome::LostOwnership | ClipboardWriteOutcome::Cancelled => {
+                self.hide_popup_window(app);
+            }
+        }
+    }
+
+    /// Resolves initial OCR output with an optional QR fallback when Windows OCR finds
+    /// `no_text`. Returns `Ok((text, from_qr, is_sensitive))` or `Err(original_err)`.
+    pub fn resolve_ocr_text_with_qr_fallback(
+        ocr_result: Result<String, String>,
+        qr_fallback: Option<DecodedQr>,
+    ) -> Result<(String, bool, bool), String> {
+        match ocr_result {
+            Ok(text) => Ok((text, false, false)),
+            Err(err) => {
+                if err == "no_text"
+                    && let Some(qr) = qr_fallback
+                {
+                    let sensitive = qr.is_sensitive();
+                    return Ok((qr.raw_text, true, sensitive));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Privacy gate for initial OCR & QR-fallback history insertion:
+    /// sensitive QR payloads (Wi-Fi passwords, `otpauth://` URIs) are NEVER inserted into
+    /// SQLite; non-sensitive results follow the exact existing OCR privacy/pause rules.
+    #[allow(clippy::too_many_arguments)]
+    pub fn should_insert_ocr_or_qr_result(
+        is_sensitive: bool,
+        was_paused_before_copy: bool,
+        capture_epoch_before_copy: u64,
+        paused_now: bool,
+        capture_epoch_now: u64,
+        capture_allowed: bool,
+        src_app: &str,
+        excluded_apps: &[String],
+    ) -> bool {
+        !is_sensitive
+            && Self::should_insert_initial_ocr_result(
+                was_paused_before_copy,
+                capture_epoch_before_copy,
+                paused_now,
+                capture_epoch_now,
+                capture_allowed,
+                src_app,
+                excluded_apps,
+            )
+    }
+
     pub fn clear_editor_ocr_state(&mut self, app: &AppWindow) {
         self.cancel_pending_ocr(app);
         self.editor_ocr_clip_id = None;
@@ -2677,19 +2873,36 @@ impl Controller {
             return;
         }
 
-        match res.output.result {
-            Ok(text) => {
+        let cached_qr = self
+            .preview_qr
+            .as_ref()
+            .filter(|(cid, _)| *cid == res.clip_id)
+            .map(|(_, qr)| qr.clone());
+        let resolved =
+            Self::resolve_ocr_text_with_qr_fallback(res.output.result, res.qr_fallback.or(cached_qr));
+
+        match resolved {
+            Ok((text, from_qr, is_sensitive)) => {
                 // Capture pause state & CAPTURE_EPOCH BEFORE copying so an auto-resume
                 // arriving before db.lock() can never insert text copied during pause.
                 let was_paused_before_copy = is_recording_paused();
                 let capture_epoch_before_copy = current_capture_epoch();
                 let _ = self.next_paste_seq();
-                let copied = write_text(&text).is_written();
+                let copied = if is_sensitive {
+                    write_sensitive_text(&text).is_written()
+                } else {
+                    let out = write_text(&text);
+                    if from_qr && let ClipboardWriteOutcome::Written(seq) = out {
+                        mark_capture_boundary(seq);
+                    }
+                    out.is_written()
+                };
                 // Acquire Database lock BEFORE RuntimePolicy lock (R3-02) and enforce
-                // pause, CAPTURE_EPOCH, Safe Mode, and excluded_apps privacy rules before inserting.
+                // sensitive-QR exclusion plus pause, CAPTURE_EPOCH, Safe Mode, and excluded_apps rules.
                 let inserted = if let Ok(d) = self.db.lock() {
                     let priv_snap = self.policy.privacy_snapshot();
-                    if Self::should_insert_initial_ocr_result(
+                    if Self::should_insert_ocr_or_qr_result(
+                        is_sensitive,
                         was_paused_before_copy,
                         capture_epoch_before_copy,
                         is_recording_paused(),
@@ -2715,7 +2928,11 @@ impl Controller {
                 self.sync_ocr_language_options(app);
                 self.open_editor_with_working_copy(app, text.clone(), text);
                 let msg = if copied {
-                    self.config.lang.text().ocr_copied
+                    if from_qr {
+                        self.config.lang.text().qr_copied
+                    } else {
+                        self.config.lang.text().ocr_copied
+                    }
                 } else {
                     self.config.lang.text().ocr_copy_failed
                 };
@@ -2867,6 +3084,7 @@ impl Controller {
 
     pub fn open_preview_for(&mut self, app: &AppWindow, rec: ClipRecord) {
         self.clear_editor_ocr_state(app);
+        self.clear_preview_qr(app);
         self.cancel_pending_transform(app);
         self.pending_focus_clip_id = None;
         self.view_mut().scroll_y = app.get_list_scroll_y();
@@ -2920,9 +3138,37 @@ impl Controller {
         app.set_ocr_busy(false);
         app.set_preview_image_fit(true);
         app.set_preview_image_zoom(1.0);
+        let qr_job = if rec.kind == ClipKind::Image {
+            rec.image_path
+                .as_deref()
+                .map(|p| (rec.id, std::path::PathBuf::from(p), self.qr_seq))
+        } else {
+            None
+        };
         self.preview_item = Some(rec);
         app.set_page("preview".into());
         app.invoke_focus_search();
+
+        // Silent background offline QR scan ONLY when opening an image clip in Quick Preview
+        if let Some((clip_id, img_path, req_seq)) = qr_job {
+            let mailbox = Arc::clone(&self.qr_mailbox);
+            let weak_done = app.as_weak();
+            std::thread::spawn(move || {
+                let decoded = decode_qr_from_image_path(&img_path);
+                if let Ok(mut q) = mailbox.lock() {
+                    q.push_back(QrUiResult {
+                        req_seq,
+                        clip_id,
+                        decoded,
+                    });
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_done.upgrade() {
+                        app.invoke_section_changed("__qr_done".into());
+                    }
+                });
+            });
+        }
     }
 
     pub fn start_focus_watcher(&self, app: &AppWindow, ctrl_rc: &Rc<RefCell<Controller>>) {
@@ -4088,6 +4334,7 @@ mod tests {
         let policy = RuntimePolicy::from_config(&cfg, false);
         let lifecycle = ImageLifecycle::new();
         let paste_err_box: PasteErrorMailbox = Arc::new(Mutex::new(VecDeque::new()));
+        let qr_box: QrMailbox = Arc::new(Mutex::new(VecDeque::new()));
         let ctrl_rc = Rc::new(RefCell::new(Controller::new(
             cfg,
             Arc::clone(&db),
@@ -4095,6 +4342,7 @@ mod tests {
             policy,
             lifecycle,
             paste_err_box,
+            qr_box,
         )));
 
         // 1. P2: pending_focus_clip_id cleared on delete_clip_for_undo AND on open_preview_for
@@ -4156,5 +4404,176 @@ mod tests {
             assert_eq!(startup_state, PauseState::Indefinite);
             assert!(!expired);
         }
+
+        // 4. Offline QR preview lifecycle: stale discard, UI state, zero DB writes
+        {
+            let id_qr_b = db
+                .lock()
+                .unwrap()
+                .insert_text("clip gamma", "Notepad")
+                .unwrap();
+            let mut c = ctrl_rc.borrow_mut();
+            let db_count_before = c.db.lock().unwrap().list_all().unwrap().len();
+            let rec_a = c.load_full_record(id_a).expect("rec a");
+            let rec_b = c.load_full_record(id_qr_b).expect("rec b");
+
+            c.popup_visible = true;
+            c.open_preview_for(&app, rec_a);
+            let seq_a = c.qr_seq;
+            assert!(!app.get_qr_detected());
+
+            let url_qr = DecodedQr::parse("https://sparkclip.app").unwrap();
+
+            // Stale seq must be discarded
+            c.handle_qr_ui_result(
+                QrUiResult {
+                    req_seq: seq_a.wrapping_sub(1),
+                    clip_id: id_a,
+                    decoded: Some(url_qr.clone()),
+                },
+                &app,
+            );
+            assert!(!app.get_qr_detected());
+
+            // Wrong clip_id must be discarded
+            c.handle_qr_ui_result(
+                QrUiResult {
+                    req_seq: seq_a,
+                    clip_id: id_qr_b,
+                    decoded: Some(url_qr.clone()),
+                },
+                &app,
+            );
+            assert!(!app.get_qr_detected());
+
+            // Valid matching result updates Preview QR bar WITHOUT inserting into history.db
+            c.handle_qr_ui_result(
+                QrUiResult {
+                    req_seq: seq_a,
+                    clip_id: id_a,
+                    decoded: Some(url_qr.clone()),
+                },
+                &app,
+            );
+            assert!(app.get_qr_detected());
+            assert_eq!(app.get_qr_kind().as_str(), "url");
+            assert_eq!(app.get_qr_preview().as_str(), "https://sparkclip.app");
+            assert_eq!(
+                c.db.lock().unwrap().list_all().unwrap().len(),
+                db_count_before,
+                "Decoding QR in Preview MUST NEVER insert into SQLite history.db"
+            );
+
+            // Switching to another clip clears QR state & invalidates old req_seq
+            c.open_preview_for(&app, rec_b);
+            assert!(!app.get_qr_detected());
+            assert_eq!(c.current_preview_qr(), None);
+            c.handle_qr_ui_result(
+                QrUiResult {
+                    req_seq: seq_a,
+                    clip_id: id_a,
+                    decoded: Some(url_qr.clone()),
+                },
+                &app,
+            );
+            assert!(!app.get_qr_detected());
+
+            // Hidden popup discards late QR results
+            let seq_b = c.qr_seq;
+            c.popup_visible = false;
+            c.handle_qr_ui_result(
+                QrUiResult {
+                    req_seq: seq_b,
+                    clip_id: id_qr_b,
+                    decoded: Some(url_qr),
+                },
+                &app,
+            );
+            assert!(!app.get_qr_detected());
+        }
+    }
+
+    #[test]
+    fn qr_stale_result_and_ocr_fallback_privacy_rules() {
+        assert!(Controller::should_accept_qr_result(5, 5, true, "preview", 42, Some(42)));
+        assert!(!Controller::should_accept_qr_result(4, 5, true, "preview", 42, Some(42)));
+        assert!(!Controller::should_accept_qr_result(5, 5, false, "preview", 42, Some(42)));
+        assert!(!Controller::should_accept_qr_result(5, 5, true, "list", 42, Some(42)));
+        assert!(!Controller::should_accept_qr_result(5, 5, true, "editor", 42, Some(42)));
+        assert!(!Controller::should_accept_qr_result(5, 5, true, "preview", 42, Some(99)));
+        assert!(!Controller::should_accept_qr_result(5, 5, true, "preview", 42, None));
+
+        // OCR succeeded -> keeps OCR text, ignores QR fallback
+        let url_qr = DecodedQr::parse("https://example.com").unwrap();
+        assert_eq!(
+            Controller::resolve_ocr_text_with_qr_fallback(
+                Ok("Hello OCR".into()),
+                Some(url_qr.clone())
+            ),
+            Ok(("Hello OCR".into(), false, false))
+        );
+
+        // OCR returned `no_text` with non-sensitive QR -> falls back cleanly to QR text
+        assert_eq!(
+            Controller::resolve_ocr_text_with_qr_fallback(
+                Err("no_text".into()),
+                Some(url_qr)
+            ),
+            Ok(("https://example.com".into(), true, false))
+        );
+
+        // OCR returned `no_text` with sensitive Wi-Fi / otpauth QR -> marks sensitive = true
+        let wifi_qr = DecodedQr::parse("WIFI:T:WPA;S:Home;P:secret123;;").unwrap();
+        assert_eq!(
+            Controller::resolve_ocr_text_with_qr_fallback(
+                Err("no_text".into()),
+                Some(wifi_qr)
+            ),
+            Ok(("WIFI:T:WPA;S:Home;P:secret123;;".into(), true, true))
+        );
+
+        let otp_qr = DecodedQr::parse("otpauth://totp/Acme:u@e.com?secret=ABCDEF").unwrap();
+        assert_eq!(
+            Controller::resolve_ocr_text_with_qr_fallback(
+                Err("no_text".into()),
+                Some(otp_qr)
+            ),
+            Ok(("otpauth://totp/Acme:u@e.com?secret=ABCDEF".into(), true, true))
+        );
+
+        // OCR returned `no_text` with no QR -> preserves `no_text`
+        assert_eq!(
+            Controller::resolve_ocr_text_with_qr_fallback(Err("no_text".into()), None),
+            Err("no_text".into())
+        );
+
+        // Non-`no_text` OCR error (e.g. `no_language_pack`) does NOT mask the error
+        let plain_qr = DecodedQr::parse("hello").unwrap();
+        assert_eq!(
+            Controller::resolve_ocr_text_with_qr_fallback(
+                Err("no_language_pack".into()),
+                Some(plain_qr)
+            ),
+            Err("no_language_pack".into())
+        );
+
+        // Privacy gate: sensitive QR fallback is NEVER inserted into history.db even when recording
+        let excluded = vec!["KeePassXC.exe".to_string()];
+        assert!(!Controller::should_insert_ocr_or_qr_result(
+            true, false, 1, false, 1, true, "SnippingTool.exe", &excluded
+        ));
+        // Non-sensitive QR fallback respects existing OCR pause/SafeMode/excluded_apps rules
+        assert!(Controller::should_insert_ocr_or_qr_result(
+            false, false, 1, false, 1, true, "SnippingTool.exe", &excluded
+        ));
+        assert!(!Controller::should_insert_ocr_or_qr_result(
+            false, true, 1, false, 1, true, "SnippingTool.exe", &excluded
+        ));
+        assert!(!Controller::should_insert_ocr_or_qr_result(
+            false, false, 1, false, 1, false, "SnippingTool.exe", &excluded
+        ));
+        assert!(!Controller::should_insert_ocr_or_qr_result(
+            false, false, 1, false, 1, true, "KeePassXC.exe", &excluded
+        ));
     }
 }

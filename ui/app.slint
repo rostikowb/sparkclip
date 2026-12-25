@@ -171,6 +171,10 @@ export component AppWindow inherits Window {
     in-out property <bool> preview-image-fit: true;
     in-out property <bool> ocr-busy: false;
     in property <bool> preview-is-json: false;
+    in-out property <bool> qr-detected: false;
+    in-out property <string> qr-kind: "";
+    in-out property <string> qr-badge: "";
+    in-out property <string> qr-preview: "";
 
     // Settings & Updates state
     in property <string> pref-hotkey: "Win+V";
@@ -292,10 +296,13 @@ export component AppWindow inherits Window {
     callback add-excluded-app(string);
     callback remove-excluded-app(int);
 
-    // OCR, Save PNG, Transforms & Updates callbacks
+    // OCR, QR, Save PNG, Transforms & Updates callbacks
     callback run-ocr();
     callback select-ocr-lang(string);
     callback rerun-ocr(bool); // force_overwrite
+    callback qr-open();
+    callback qr-copy();
+    callback qr-paste();
     callback save-image();
     callback open-item-url(int);
     callback transform-clip(int, string, bool); // (idx, kind, paste_directly)
@@ -1301,6 +1308,10 @@ export component AppWindow inherits Window {
                 ocr-busy: root.ocr-busy;
                 transform-busy: root.transform-busy;
                 is-json: root.preview-is-json;
+                qr-detected: root.qr-detected;
+                qr-kind: root.qr-kind;
+                qr-badge: root.qr-badge;
+                qr-preview: root.qr-preview;
                 back => { root.go-back(); }
                 paste(plain) => { root.paste-clip(root.selected-index, plain); }
                 copy => { root.copy-selected(); }
@@ -1310,6 +1321,9 @@ export component AppWindow inherits Window {
                 run-ocr => { root.run-ocr(); }
                 save-image => { root.save-image(); }
                 open-url => { root.open-item-url(-1); }
+                qr-open => { root.qr-open(); }
+                qr-copy => { root.qr-copy(); }
+                qr-paste => { root.qr-paste(); }
                 transform(k) => { root.transform-clip(-1, k, false); }
                 open-transform-menu => {
                     root.active-overlay = root.active-overlay == "transform-menu" ? "" : "transform-menu";

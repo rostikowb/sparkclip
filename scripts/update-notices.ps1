@@ -108,6 +108,7 @@ $bsd2Pkgs  = $pkgs | Where-Object { $_.license -eq 'BSD-2-Clause' }
 $bsd3Pkgs  = $pkgs | Where-Object { $_.license -eq 'BSD-3-Clause' }
 $uniPkgs   = $pkgs | Where-Object { $_.license -match 'Unicode-3\.0' }
 $zlibPkgs  = $pkgs | Where-Object { $_.license -eq 'Zlib' }
+$iscPkgs   = $pkgs | Where-Object { $_.license -match '\bISC\b' }
 $apacheOnlyPkgs = $pkgs | Where-Object { $_.license -eq 'Apache-2.0' }
 $mitOnlyPkgs = $pkgs | Where-Object { $_.license -eq 'MIT' }
 
@@ -221,6 +222,34 @@ foreach ($p in $zlibPkgs) {
 }
 [void]$sb.AppendLine("---")
 [void]$sb.AppendLine("")
+
+# 6b. ISC crates (including composite expressions such as `(MIT OR Apache-2.0) AND ISC`)
+if ($iscPkgs.Count -gt 0) {
+    [void]$sb.AppendLine("## 6b. ISC-Licensed Rust Crates")
+    foreach ($p in $iscPkgs) {
+        $dir = Split-Path -Parent $p.manifest_path
+        $licPath = Find-LicenseFile $dir @('LICENSE-ISC', 'LICENSE-ISC.txt', 'LICENSE', 'LICENSE.txt', 'COPYING')
+        $licText = Read-Trimmed $licPath
+        if (-not $licText) {
+            throw "Missing ISC LICENSE file for crate $($p.name) $($p.version) in $dir"
+        }
+        [void]$sb.AppendLine("### ``$($p.name) $($p.version)`` ($($p.license))")
+        if ($p.repository) { [void]$sb.AppendLine("- Repository: $($p.repository)") }
+        $mitPath = Find-LicenseFile $dir @('LICENSE-MIT', 'LICENSE-MIT.txt') $false
+        $mitText = Read-Trimmed $mitPath
+        $mitCopyrights = Extract-CopyrightLines $mitText
+        if ($mitCopyrights.Count -gt 0) {
+            [void]$sb.AppendLine("- Additional MIT notice: $($mitCopyrights -join '; ')")
+        }
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine('```text')
+        [void]$sb.AppendLine($licText)
+        [void]$sb.AppendLine('```')
+        [void]$sb.AppendLine("")
+    }
+    [void]$sb.AppendLine("---")
+    [void]$sb.AppendLine("")
+}
 
 # 7. MIT-only crates (including verbatim rusqlite notice & bundled SQLite public domain)
 [void]$sb.AppendLine("## 7. MIT-Licensed Rust Crates (Verbatim Notices)")

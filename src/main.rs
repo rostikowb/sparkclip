@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod diagnostics;
 mod i18n;
+mod qr;
 mod search;
 mod storage;
 mod transform;

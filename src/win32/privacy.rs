@@ -63,6 +63,38 @@ pub unsafe fn is_open_clipboard_sensitive() -> bool {
     false
 }
 
+/// Marks the currently open clipboard (`OpenClipboard` succeeded) with Windows'
+/// standard privacy formats (`ExcludeClipboardContentFromMonitorProcessing` and
+/// `CanIncludeInClipboardHistory = 0`) so neither Windows Clipboard History / cloud sync
+/// nor third-party clipboard monitors record sensitive secrets (e.g. Wi-Fi passwords or
+/// `otpauth://` 2FA URIs copied from QR codes).
+pub unsafe fn mark_open_clipboard_sensitive() {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    let fmts = privacy_formats();
+    let set_dword = |fmt: u32, val: u32| {
+        if fmt == 0 {
+            return;
+        }
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) {
+            let ptr = GlobalLock(hmem) as *mut u32;
+            if !ptr.is_null() {
+                *ptr = val;
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_err() {
+                    let _ = GlobalFree(Some(hmem));
+                }
+            } else {
+                let _ = GlobalFree(Some(hmem));
+            }
+        }
+    };
+    set_dword(fmts.exclude_monitor, 0);
+    set_dword(fmts.can_include_history, 0);
+}
+
 unsafe fn hwnd_app_info(hwnd: HWND) -> Option<(String, String)> {
     if hwnd.0.is_null() {
         return None;
