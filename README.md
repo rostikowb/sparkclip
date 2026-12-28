@@ -30,21 +30,21 @@ Ultra-fast clipboard history, pinned snippets, offline image OCR & QR recognitio
 
 ## Why SparkClip?
 
-Windows 11's built-in input host (`TextInputHost.exe` + `cbdhsvc`, powering `Win + V` & `Win + .`) routinely balloons to **hundreds of MB of RAM** over a work session and hesitates every time you press the shortcut. Most alternatives pull in **Electron**, **WebView2**, or **Qt** — trading one bloated runtime for another.
+Windows 11's built-in input host (`TextInputHost.exe` + `cbdhsvc`, powering `Win + V` & `Win + .`) caps history at **25 unsearchable items wiped on reboot**, yet routinely balloons to **hundreds of MB of RAM** over a work session and hesitates every time you press the shortcut. Most alternatives pull in **Electron**, **WebView2**, or **Qt** — trading one bloated runtime for another.
 
-SparkClip is a **single standalone ~12.5 MB Windows binary** powered by native Win32 hooks, Direct3D 11 + DirectComposition flip-model presentation, SQLite WAL, and O(1) virtualized lists — **zero WebView2, zero `wgpu`/OpenGL bloat, zero telemetry**.
+SparkClip is a **single standalone ~12.5 MB Windows binary** powered by native Win32 hooks, Direct3D 11 + DirectComposition flip-model presentation, persistent SQLite WAL storage (**500 / 1,000 / Unlimited** items surviving reboots), and O(1) virtualized lists — **zero WebView2, zero `wgpu`/OpenGL bloat, zero telemetry**.
 
 <p align="center">
   <img src="docs/assets/ram-benchmark.svg" alt="Idle Private RAM Comparison Chart" width="760"/>
 </p>
 
-| Clipboard Manager | Idle Private RAM | Engine | Replaces `Win+V` | Offline Image OCR | Privacy Guard | License |
-| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
-| **SparkClip** | **4–6 MB** *(5.8 MB @ 1,000 items)* | **Rust + Slint + Win32 DirectComposition** | Yes (+ optional Admin UIPI mode) | **Built-in WinRT OCR** | Password + `.exe` filter | MIT |
-| Windows Input Host (`Win+V` / `.`) | up to 900 MB\* | XAML / WebView | Built-in | No | Basic | Proprietary |
-| Ditto | 15–35 MB | C++ / MFC | Via config | No | Yes | GPL |
-| CopyQ | 40–90 MB | C++ / Qt | Via config | Plugin | Partial | GPL |
-| EcoPaste | 90–180 MB | Tauri + WebView2 | Via config | Cloud/plugin | Yes | Apache-2.0 |
+| Clipboard Manager | Idle Private RAM | History Limit | Engine | Replaces `Win+V` | Offline OCR & QR | Privacy Guard | License |
+| :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: |
+| **SparkClip** | **4–6 MB** *(~5.9 MB @ 1,000 items)* | **500 / 1,000 / Unlimited** *(persistent)* | **Rust + Slint + Win32 DirectComposition** | Yes (+ optional Admin UIPI mode) | **Built-in WinRT OCR + QR** | Password + `.exe` + Timed Pause | MIT |
+| Windows Input Host (`Win+V` / `.`) | up to 900 MB\* | 25 *(cleared on reboot, no search)* | XAML / WebView | Built-in | No | Basic | Proprietary |
+| Ditto | 15–35 MB | Configurable | C++ / MFC | Via config | No | Yes | GPL |
+| CopyQ | 40–90 MB | Configurable | C++ / Qt | Via config | Plugin | Partial | GPL |
+| EcoPaste | 90–180 MB | Configurable | Tauri + WebView2 | Via config | Cloud/plugin | Yes | Apache-2.0 |
 
 <sub>*Observed warm RAM of Windows Input Host (<code>TextInputHost.exe</code> + <code>cbdhsvc</code>, which also serves other Windows input features) after active clipboard/emoji use. SparkClip cold-tray idle Private RAM is measured via <code>scripts/bench-release.ps1</code> on a 1,000-item / 200-PNG database.</sub>
 
@@ -52,7 +52,8 @@ SparkClip is a **single standalone ~12.5 MB Windows binary** powered by native W
 
 ## Highlights Built for Speed
 
-- **Native `Win + V` & `Win + .` / `Win + ;` Replacement** — Choose between `Win + V`, `Alt + V`, `Ctrl + Shift + V`, and ``Ctrl + ` `` with automatic conflict rollback, plus optional `Win + .` / `Win + ;` (or `Alt + .`) emoji picker replacement — cleanly hiding without waking `TextInputHost.exe`, restoring focus with high-resolution waitable timers, and pasting via `SendInput` (`Enter`) or plain text (`Shift + Enter`), with non-blocking async decoding for large PNG screenshots.
+- **Native `Win + V` & `Win + .` / `Win + ;` Replacement** — Choose between `Win + V`, `Alt + V`, `Ctrl + Shift + V`, and ``Ctrl + ` `` with automatic conflict rollback, plus optional `Win + .` / `Win + ;` (or `Alt + .`) emoji picker replacement — cleanly hiding without waking `TextInputHost.exe`, restoring focus with high-resolution waitable timers, and pasting reliably across browsers, terminals, native GPU apps, and non-Latin keyboard layouts (`VK_LCONTROL` + target-layout hardware scan codes) via `Enter` or plain text (`Shift + Enter`), with non-blocking async decoding for large PNG screenshots.
+- **Persistent Searchable History (Up to Unlimited)** — Keep **100, 250, 500 (default), 1,000, or Unlimited** clips in local SQLite WAL storage across reboots, with configurable retention (**7d / 30d / 90d / Never**) and instant substring + deep search.
 - **Works Over Administrator Windows *(Optional)*** — By default SparkClip runs completely without admin rights. Because Windows UIPI blocks non-elevated hooks over elevated apps (Task Manager, Admin PowerShell, Argus), Settings includes an optional **Work in Administrator windows** toggle that registers a battery-safe Scheduled Task (`HighestAvailable`) after a single UAC prompt.
 - **Hardware VBlank-Paced DirectComposition UI** — `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `FrameLatencyWaitableObject` synced to your display refresh rate, lazy D3D11 init (zero GPU allocation until first open), automatic `IDXGIDevice3::Trim()` on hide, and O(1) list virtualization (~19 mounted rows even at 1,000+ items).
 - **Multilingual Offline Windows 11 OCR (`Extract text`) & Offline QR Recognition** — Press `Space` on any copied screenshot to extract text offline using Windows' native `Windows.Media.Ocr` engine with **zero bundled ML weights** (using your installed Windows OCR language packs, with automatic language prioritization and manual language re-run right inside the Editor). Quick preview also silently detects **QR codes** offline in the background — showing a zero-clutter contextual bar ONLY when a QR code is found (safe `http://`/`https://` link open & copy, parsed Wi-Fi SSID & password copy, redacted `otpauth://` 2FA & plain text copy/paste, with privacy boundaries and non-sensitive OCR fallback). Save any clip as PNG via `Ctrl + S`.
