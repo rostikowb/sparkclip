@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::CloseHandle;
@@ -30,6 +31,32 @@ const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
 /// Prevents delayed startup temp cleanup from racing with an update download or spawned
 /// installer/helper started within the first 15 seconds of launch.
 static UPDATE_TEMP_IN_USE: AtomicBool = AtomicBool::new(false);
+static UPDATE_TEMP_LOCK: Mutex<()> = Mutex::new(());
+
+struct UpdateTempGuard {
+    disarmed: bool,
+}
+
+impl UpdateTempGuard {
+    fn acquire() -> Self {
+        let _lock = UPDATE_TEMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        UPDATE_TEMP_IN_USE.store(true, Ordering::SeqCst);
+        Self { disarmed: false }
+    }
+
+    fn disarm(mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for UpdateTempGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _lock = UPDATE_TEMP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
+        }
+    }
+}
 
 fn sanitize_update_filename_component(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
@@ -199,6 +226,10 @@ pub fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
 }
 
 pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<(), String> {
+    // Acquire the RAII temp guard BEFORE downloading so delayed 15s startup cleanup
+    // can never race with staging or spawning update files in %TEMP%.
+    let temp_guard = UpdateTempGuard::acquire();
+
     let text = lang.text();
     let download = |url: &str, limit| {
         winhttp_get_bytes(url, limit, false)
@@ -246,7 +277,6 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
     let safe_tag = sanitize_update_filename_component(&info.tag, "latest");
     let safe_name = sanitize_update_filename_component(asset_name, "sparkclip.exe");
     let downloaded_path = tmp_dir.join(format!("sparkclip-update-{safe_tag}-{safe_name}"));
-    UPDATE_TEMP_IN_USE.store(true, Ordering::SeqCst);
 
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&downloaded_path)?;
@@ -256,7 +286,6 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&downloaded_path);
-        UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
         return Err(save_error(err));
     }
 
@@ -271,7 +300,6 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
             .spawn()
         {
             let _ = fs::remove_file(&downloaded_path);
-            UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
             return Err(launch_error(err));
         }
     } else if use_installer {
@@ -280,7 +308,6 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
             .spawn()
         {
             let _ = fs::remove_file(&downloaded_path);
-            UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
             return Err(launch_error(err));
         }
     } else {
@@ -288,7 +315,6 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
             Ok(exe) => exe,
             Err(err) => {
                 let _ = fs::remove_file(&downloaded_path);
-                UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
                 return Err(launch_error(err));
             }
         };
@@ -296,7 +322,6 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
         if let Err(err) = fs::copy(&current_exe, &helper_exe) {
             let _ = fs::remove_file(&downloaded_path);
             let _ = fs::remove_file(&helper_exe);
-            UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
             return Err(save_error(err));
         }
         let pid = std::process::id().to_string();
@@ -311,19 +336,24 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
         {
             let _ = fs::remove_file(&downloaded_path);
             let _ = fs::remove_file(&helper_exe);
-            UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
             return Err(launch_error(err));
         }
     }
 
+    // Keep UPDATE_TEMP_IN_USE = true for the remainder of the process lifetime so the
+    // spawned MSI/Inno/portable helper owns its %TEMP% files cleanly.
+    temp_guard.disarm();
     Ok(())
 }
 
 /// Removes stale update installers (`sparkclip-update-*`) and portable helper copies
 /// (`sparkclip-updater.exe`) left in `%TEMP%` after completed or aborted updates.
 /// Never deletes directories, symlinks, foreign files, active update files, or the
-/// currently running executable.
+/// currently running executable. Never blocks the UI thread if an update holds the lock.
 pub fn cleanup_stale_update_files() {
+    let Ok(_lock) = UPDATE_TEMP_LOCK.try_lock() else {
+        return;
+    };
     let current_exe = std::env::current_exe().ok();
     let _ = cleanup_stale_update_files_if_idle(
         UPDATE_TEMP_IN_USE.load(Ordering::SeqCst),
@@ -1062,5 +1092,44 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  SparkClip-Setu
         );
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn update_temp_guard_resets_on_drop_and_preserves_flag_when_disarmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("sparkclip-update-v0.2.0.msi");
+        fs::write(&stale, b"installer").unwrap();
+
+        {
+            let _guard = UpdateTempGuard::acquire();
+            assert!(UPDATE_TEMP_IN_USE.load(Ordering::SeqCst));
+            // While guard is held, cleanup must be a no-op
+            assert_eq!(
+                cleanup_stale_update_files_if_idle(
+                    UPDATE_TEMP_IN_USE.load(Ordering::SeqCst),
+                    dir.path(),
+                    None,
+                ),
+                0
+            );
+            assert!(stale.exists());
+        }
+        // Dropped without disarm -> flag resets and cleanup can proceed
+        assert!(!UPDATE_TEMP_IN_USE.load(Ordering::SeqCst));
+        assert_eq!(
+            cleanup_stale_update_files_if_idle(
+                UPDATE_TEMP_IN_USE.load(Ordering::SeqCst),
+                dir.path(),
+                None,
+            ),
+            1
+        );
+        assert!(!stale.exists());
+
+        // Disarming keeps UPDATE_TEMP_IN_USE = true (then manually reset for test isolation)
+        let guard = UpdateTempGuard::acquire();
+        guard.disarm();
+        assert!(UPDATE_TEMP_IN_USE.load(Ordering::SeqCst));
+        UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
     }
 }

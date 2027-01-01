@@ -108,21 +108,22 @@ fn normalize_rgba_for_ocr(rgba: &mut image::RgbaImage) {
         return;
     }
 
-    let w = rgba.width();
-    let h = rgba.height();
+    let w = rgba.width() as usize;
+    let h = rgba.height() as usize;
     let mut transparent_weight: f64 = 0.0;
     let mut opaque_weight: f64 = 0.0;
     let mut fg_lum_sum: f64 = 0.0;
     let mut solid_count: u64 = 0;
     let mut solid_lum_sum: f64 = 0.0;
-    let mut interior_count: u64 = 0;
-    let mut interior_lum_sum: f64 = 0.0;
-    let mut interior_dark: u64 = 0;
-    let mut interior_light: u64 = 0;
 
+    // 2-pass Manhattan distance-to-transparent transform (capped at 16) over solid pixels
+    // (a >= 240). Image borders are treated as opaque so rounded window edges touching the
+    // canvas border remain deep interior.
+    let mut dist = vec![0u8; w * h];
     for y in 0..h {
+        let row_off = y * w;
         for x in 0..w {
-            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            let [r, g, b, a] = rgba.get_pixel(x as u32, y as u32).0;
             let af = a as f64;
             transparent_weight += (255 - a) as f64;
             if a > 0 {
@@ -132,18 +133,59 @@ fn normalize_rgba_for_ocr(rgba: &mut image::RgbaImage) {
                 if a >= 240 {
                     solid_count += 1;
                     solid_lum_sum += lum;
-                    let is_interior = (x == 0 || rgba.get_pixel(x - 1, y).0[3] >= 240)
-                        && (x + 1 >= w || rgba.get_pixel(x + 1, y).0[3] >= 240)
-                        && (y == 0 || rgba.get_pixel(x, y - 1).0[3] >= 240)
-                        && (y + 1 >= h || rgba.get_pixel(x, y + 1).0[3] >= 240);
-                    if is_interior {
-                        interior_count += 1;
-                        interior_lum_sum += lum;
-                        if lum < 96.0 {
-                            interior_dark += 1;
-                        } else if lum > 160.0 {
-                            interior_light += 1;
-                        }
+                    let mut d = 16u8;
+                    if x > 0 {
+                        d = d.min(dist[row_off + x - 1].saturating_add(1));
+                    }
+                    if y > 0 {
+                        d = d.min(dist[row_off - w + x].saturating_add(1));
+                    }
+                    dist[row_off + x] = d;
+                }
+            }
+        }
+    }
+    let mut max_dist = 0u8;
+    for y in (0..h).rev() {
+        let row_off = y * w;
+        for x in (0..w).rev() {
+            let idx = row_off + x;
+            let mut d = dist[idx];
+            if d > 0 {
+                if x + 1 < w {
+                    d = d.min(dist[idx + 1].saturating_add(1));
+                }
+                if y + 1 < h {
+                    d = d.min(dist[idx + w].saturating_add(1));
+                }
+                dist[idx] = d;
+                if d > max_dist {
+                    max_dist = d;
+                }
+            }
+        }
+    }
+
+    // Peel up to 3px of exterior outline/halo/drop-shadow from solid silhouettes so 1–3px
+    // contrasting outlines never flip polarity and erase glyph fills.
+    let core_threshold = max_dist.min(4);
+    let mut core_count: u64 = 0;
+    let mut core_lum_sum: f64 = 0.0;
+    let mut core_dark: u64 = 0;
+    let mut core_light: u64 = 0;
+    if core_threshold > 0 {
+        for y in 0..h {
+            let row_off = y * w;
+            for x in 0..w {
+                if dist[row_off + x] >= core_threshold {
+                    let [r, g, b, _] = rgba.get_pixel(x as u32, y as u32).0;
+                    let lum = rgb_luminance(r, g, b);
+                    core_count += 1;
+                    core_lum_sum += lum;
+                    if lum < 96.0 {
+                        core_dark += 1;
+                    } else if lum > 160.0 {
+                        core_light += 1;
                     }
                 }
             }
@@ -158,19 +200,19 @@ fn normalize_rgba_for_ocr(rgba: &mut image::RgbaImage) {
         if transparent_ratio < 0.10 {
             // Mostly opaque screenshot with small transparent border/rounded corners.
             fg_mean_lum < 128.0
-        } else if interior_count > 0 {
-            // Evaluate strictly interior opaque pixels (a >= 240 with opaque 4-neighbors)
-            // so semi-transparent drop shadows and 1px exterior outlines/halos never flip
-            // polarity and erase foreground glyphs.
-            let interior_mean_lum = interior_lum_sum / (interior_count as f64);
-            if interior_mean_lum < 128.0 {
-                // Dark interior: keep as dark-on-white unless the opaque dark surface
-                // contains contrasting light interior glyphs (e.g. dark card with white text).
-                (interior_light as f64) / (interior_count as f64) >= 0.005
+        } else if core_count > 0 {
+            let core_mean_lum = core_lum_sum / (core_count as f64);
+            let is_large_window_capture = transparent_ratio < 0.35 && max_dist >= 8;
+            if core_mean_lum < 128.0 {
+                // Dark core: keep dark-on-white unless it's a dark window/card containing
+                // contrasting light glyphs inside its deep interior.
+                let light_ratio = (core_light as f64) / (core_count as f64);
+                light_ratio >= 0.005 || (is_large_window_capture && core_light > 0)
             } else {
-                // Light interior: composite on black + invert to dark-on-white unless the
-                // opaque light surface contains contrasting dark interior glyphs (light card).
-                (interior_dark as f64) / (interior_count as f64) < 0.005
+                // Light core: invert to dark-on-white unless it's a light window/card
+                // containing contrasting dark glyphs inside its deep interior.
+                let dark_ratio = (core_dark as f64) / (core_count as f64);
+                !(dark_ratio >= 0.005 || (is_large_window_capture && core_dark > 0))
             }
         } else if solid_count > 0 {
             (solid_lum_sum / (solid_count as f64)) >= 128.0
@@ -1498,6 +1540,88 @@ mod tests {
         assert!(
             shadow_ocr.contains("transparent") && shadow_ocr.contains("alpha") && shadow_ocr.contains("2026"),
             "Unexpected drop-shadowed light-on-transparent OCR result: {shadow_ocr:?}"
+        );
+    }
+
+    #[test]
+    fn normalizes_thick_outlined_transparent_text_and_shadowed_dark_window() {
+        // Case 1: 20x20 black glyph with a 2px white sticker halo on transparent background
+        let mut dark_with_2px_halo = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+        for y in 8..32 {
+            for x in 8..32 {
+                dark_with_2px_halo.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        for y in 10..30 {
+            for x in 10..30 {
+                dark_with_2px_halo.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        normalize_rgba_for_ocr(&mut dark_with_2px_halo);
+        assert_eq!(dark_with_2px_halo.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(
+            dark_with_2px_halo.get_pixel(20, 20).0,
+            [0, 0, 0, 255],
+            "2px white halo must not flip polarity and erase black glyph fill"
+        );
+
+        // Case 2: 20x20 white glyph with a 2px black outline on transparent background
+        let mut white_with_2px_outline = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+        for y in 8..32 {
+            for x in 8..32 {
+                white_with_2px_outline.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        for y in 10..30 {
+            for x in 10..30 {
+                white_with_2px_outline.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        normalize_rgba_for_ocr(&mut white_with_2px_outline);
+        assert_eq!(white_with_2px_outline.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(
+            white_with_2px_outline.get_pixel(20, 20).0,
+            [0, 0, 0, 255],
+            "2px black outline must not erase white glyph fill into white"
+        );
+
+        // Case 3: Thin 3px white stroke with 2px black outline (7px total width)
+        let mut thin_white_2px_outline = RgbaImage::from_pixel(40, 40, Rgba([0, 0, 0, 0]));
+        for y in 10..30 {
+            for x in 10..17 {
+                thin_white_2px_outline.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+            for x in 12..15 {
+                thin_white_2px_outline.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        normalize_rgba_for_ocr(&mut thin_white_2px_outline);
+        assert_eq!(thin_white_2px_outline.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(
+            thin_white_2px_outline.get_pixel(13, 20).0,
+            [0, 0, 0, 255],
+            "thin 3px white stroke with 2px black outline must invert to dark text on white"
+        );
+
+        // Case 4: Dark window capture with ~20% transparent drop-shadow padding and sparse white text (<0.5%)
+        let mut dark_win = RgbaImage::from_pixel(100, 100, Rgba([0, 0, 0, 0]));
+        for y in 6..94 {
+            for x in 6..94 {
+                dark_win.put_pixel(x, y, Rgba([24, 24, 28, 255]));
+            }
+        }
+        // Only 15 white pixels (<0.2% of dark interior)
+        for x in 40..55 {
+            dark_win.put_pixel(x, 50, Rgba([245, 245, 245, 255]));
+        }
+        normalize_rgba_for_ocr(&mut dark_win);
+        assert!(
+            dark_win.get_pixel(20, 20).0[0] > 200,
+            "dark window surface with transparent shadow margin should invert to light background"
+        );
+        assert!(
+            dark_win.get_pixel(47, 50).0[0] < 40,
+            "sparse white text on dark shadowed window should invert to dark text"
         );
     }
 }
