@@ -1531,10 +1531,10 @@ fn register_settings_callbacks(app: &AppWindow, ctrl: &Rc<RefCell<Controller>>) 
             if !c.config.elevated_mode {
                 c.focus_timer.stop();
                 let launched = launch_elevated_self("--install-elevated-task --relaunch");
+                if c.popup_visible {
+                    c.start_focus_watcher(&app, &ctrl);
+                }
                 if !launched {
-                    if c.popup_visible {
-                        c.start_focus_watcher(&app, &ctrl);
-                    }
                     let msg = c.config.lang.text().uac_cancelled;
                     c.show_notice(&app, msg, true, false, app.as_weak(), &ctrl);
                 }

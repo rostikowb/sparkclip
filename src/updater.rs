@@ -8,6 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::CloseHandle;
@@ -25,6 +26,29 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API_URL: &str = "https://api.github.com/repos/rostikowb/sparkclip/releases/latest";
 const MAX_API_BYTES: usize = 512 * 1024;
 const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Prevents delayed startup temp cleanup from racing with an update download or spawned
+/// installer/helper started within the first 15 seconds of launch.
+static UPDATE_TEMP_IN_USE: AtomicBool = AtomicBool::new(false);
+
+fn sanitize_update_filename_component(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
@@ -219,7 +243,11 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
     }
 
     let tmp_dir = std::env::temp_dir();
-    let downloaded_path = tmp_dir.join(format!("sparkclip-update-{}-{asset_name}", info.tag));
+    let safe_tag = sanitize_update_filename_component(&info.tag, "latest");
+    let safe_name = sanitize_update_filename_component(asset_name, "sparkclip.exe");
+    let downloaded_path = tmp_dir.join(format!("sparkclip-update-{safe_tag}-{safe_name}"));
+    UPDATE_TEMP_IN_USE.store(true, Ordering::SeqCst);
+
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&downloaded_path)?;
         f.write_all(&binary_bytes)?;
@@ -228,6 +256,7 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&downloaded_path);
+        UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
         return Err(save_error(err));
     }
 
@@ -242,6 +271,7 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
             .spawn()
         {
             let _ = fs::remove_file(&downloaded_path);
+            UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
             return Err(launch_error(err));
         }
     } else if use_installer {
@@ -250,6 +280,7 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
             .spawn()
         {
             let _ = fs::remove_file(&downloaded_path);
+            UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
             return Err(launch_error(err));
         }
     } else {
@@ -257,6 +288,7 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
             Ok(exe) => exe,
             Err(err) => {
                 let _ = fs::remove_file(&downloaded_path);
+                UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
                 return Err(launch_error(err));
             }
         };
@@ -264,6 +296,7 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
         if let Err(err) = fs::copy(&current_exe, &helper_exe) {
             let _ = fs::remove_file(&downloaded_path);
             let _ = fs::remove_file(&helper_exe);
+            UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
             return Err(save_error(err));
         }
         let pid = std::process::id().to_string();
@@ -278,6 +311,7 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
         {
             let _ = fs::remove_file(&downloaded_path);
             let _ = fs::remove_file(&helper_exe);
+            UPDATE_TEMP_IN_USE.store(false, Ordering::SeqCst);
             return Err(launch_error(err));
         }
     }
@@ -287,10 +321,26 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
 
 /// Removes stale update installers (`sparkclip-update-*`) and portable helper copies
 /// (`sparkclip-updater.exe`) left in `%TEMP%` after completed or aborted updates.
-/// Never deletes directories, symlinks, foreign files, or the currently running executable.
+/// Never deletes directories, symlinks, foreign files, active update files, or the
+/// currently running executable.
 pub fn cleanup_stale_update_files() {
     let current_exe = std::env::current_exe().ok();
-    let _ = cleanup_stale_update_files_in(&std::env::temp_dir(), current_exe.as_deref());
+    let _ = cleanup_stale_update_files_if_idle(
+        UPDATE_TEMP_IN_USE.load(Ordering::SeqCst),
+        &std::env::temp_dir(),
+        current_exe.as_deref(),
+    );
+}
+
+fn cleanup_stale_update_files_if_idle(
+    update_in_use: bool,
+    dir: &Path,
+    current_exe: Option<&Path>,
+) -> usize {
+    if update_in_use {
+        return 0;
+    }
+    cleanup_stale_update_files_in(dir, current_exe)
 }
 
 fn is_stale_update_temp_name(name: &str) -> bool {
@@ -353,7 +403,9 @@ where
     FErr: FnMut(&str),
 {
     let backup = PathBuf::from(format!("{}.bak", target.display()));
+    let staged = PathBuf::from(format!("{}.new.tmp", target.display()));
     let _ = fs::remove_file(&backup);
+    let _ = fs::remove_file(&staged);
 
     if !source.is_file() {
         if target.is_file() {
@@ -363,24 +415,54 @@ where
         return 1;
     }
 
+    // Stage the downloaded binary into target's directory BEFORE moving target so disk-full
+    // or read-only-directory failures never leave the existing binary moved or partially overwritten,
+    // and the final swap is a same-volume atomic rename.
+    let stage_res = (|| -> std::io::Result<()> {
+        let mut src = fs::File::open(source)?;
+        let mut dst = fs::File::create(&staged)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(source);
+        if target.is_file() {
+            let _ = spawn_target(target);
+        }
+        on_error(&format!("stage update failed: {err}"));
+        return 1;
+    }
+
     // Retry briefly in case antivirus holds the newly closed exe
     let mut swapped = false;
+    let mut backup_created = false;
     let mut last_error = String::from("Could not replace executable");
     let attempts = max_retries.max(1);
     for attempt in 0..attempts {
-        match fs::rename(target, &backup) {
-            Ok(()) => match fs::copy(source, target) {
-                Ok(_) => {
-                    swapped = true;
-                    break;
-                }
+        if !backup_created {
+            match fs::rename(target, &backup) {
+                Ok(()) => backup_created = true,
                 Err(err) => {
-                    last_error = format!("copy update failed: {err}");
-                    let _ = fs::rename(&backup, target);
+                    last_error = format!("rename target failed: {err}");
+                    if attempt + 1 < attempts && !retry_delay.is_zero() {
+                        std::thread::sleep(retry_delay);
+                    }
+                    continue;
                 }
-            },
+            }
+        }
+        match fs::rename(&staged, target) {
+            Ok(()) => {
+                swapped = true;
+                break;
+            }
             Err(err) => {
-                last_error = format!("rename target failed: {err}");
+                last_error = format!("promote staged update failed: {err}");
+                if fs::rename(&backup, target).is_ok() {
+                    backup_created = false;
+                }
             }
         }
         if attempt + 1 < attempts && !retry_delay.is_zero() {
@@ -388,9 +470,13 @@ where
         }
     }
 
+    let _ = fs::remove_file(&staged);
     let _ = fs::remove_file(source);
 
     if !swapped {
+        if backup_created && !target.is_file() {
+            let _ = fs::rename(&backup, target);
+        }
         if target.is_file() {
             let _ = spawn_target(target);
         }
@@ -743,6 +829,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  SparkClip-Setu
         fs::create_dir(&subdir).unwrap();
 
         // When current_exe points to helper, helper is NOT deleted while running
+        let other_exe = dir.path().join("sparkclip.exe");
         let removed_while_helper = cleanup_stale_update_files_in(dir.path(), Some(&helper));
         assert_eq!(removed_while_helper, 2);
         assert!(!msi.exists());
@@ -751,9 +838,29 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  SparkClip-Setu
         assert!(unrelated.exists(), "unrelated temp file must be preserved");
         assert!(subdir.exists(), "directories must never be deleted");
 
+        assert_eq!(
+            sanitize_update_filename_component("v0.2.1", "latest"),
+            "v0.2.1"
+        );
+        assert_eq!(
+            sanitize_update_filename_component("..\\evil/../../cmd.exe", "fallback"),
+            "fallback"
+        );
+        assert_eq!(
+            sanitize_update_filename_component("SparkClip-v0.2.1-x64.msi", "fallback"),
+            "SparkClip-v0.2.1-x64.msi"
+        );
+
+        // When an update is actively in progress/launched, cleanup must be a no-op
+        assert_eq!(
+            cleanup_stale_update_files_if_idle(true, dir.path(), Some(&other_exe)),
+            0
+        );
+        assert!(helper.exists(), "active update helper must not be deleted while in use");
+
         // On normal startup (current_exe is elsewhere), stale helper IS deleted
-        let other_exe = dir.path().join("sparkclip.exe");
-        let removed_on_startup = cleanup_stale_update_files_in(dir.path(), Some(&other_exe));
+        let removed_on_startup =
+            cleanup_stale_update_files_if_idle(false, dir.path(), Some(&other_exe));
         assert_eq!(removed_on_startup, 1);
         assert!(!helper.exists());
         assert!(unrelated.exists());
@@ -827,6 +934,10 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  SparkClip-Setu
         );
         assert_eq!(code3, 1);
         assert!(!source3.exists(), "source temp file must be removed even on rename failure");
+        assert!(
+            !PathBuf::from(format!("{}.new.tmp", missing_target.display())).exists(),
+            "staged temp file must be cleaned up on failure"
+        );
         assert!(!errors3.is_empty());
 
         // 4. New binary fails to start -> rolls back to previous binary, relaunches old, surfaces error
@@ -870,7 +981,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  SparkClip-Setu
         let addr = listener.local_addr().unwrap();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut req_buf = [0u8; 1024];
                 let n = stream.read(&mut req_buf).unwrap_or(0);
@@ -892,6 +1003,14 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  SparkClip-Setu
                     );
                     let _ = stream.write_all(hdr.as_bytes());
                     let _ = stream.write_all(&body);
+                } else if first_line.contains("GET /oversized-chunked ") {
+                    // Chunked response with no Content-Length exceeding max_bytes
+                    let chunk = "a".repeat(80);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+                        chunk.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
                 } else if first_line.contains("GET /truncated-chunked ") {
                     // Send incomplete chunked body then drop socket abruptly
                     let _ = stream.write_all(
@@ -919,6 +1038,13 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  SparkClip-Setu
         assert!(
             err_big.contains("maximum allowed size"),
             "expected size limit error, got: {err_big}"
+        );
+
+        let err_big_chunked =
+            winhttp_get_bytes(&format!("{base}/oversized-chunked"), 64, false).unwrap_err();
+        assert!(
+            err_big_chunked.contains("maximum allowed size"),
+            "expected chunked size limit error, got: {err_big_chunked}"
         );
 
         let err_trunc =

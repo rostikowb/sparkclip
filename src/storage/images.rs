@@ -169,7 +169,8 @@ fn is_valid_cached_png(path: &Path) -> bool {
     let Ok(meta) = f.metadata() else {
         return false;
     };
-    if !meta.is_file() || meta.len() < 45 {
+    // Minimum valid PNG: 8-byte signature + 25-byte IHDR + >=12-byte IDAT + 12-byte IEND = 57 bytes.
+    if !meta.is_file() || meta.len() < 57 {
         return false;
     }
     let mut sig = [0u8; 8];
@@ -247,9 +248,12 @@ pub fn cleanup_stale_image_tmp_files(images_dir: &Path, protected: &HashSet<Stri
         if let Some(tmp_idx) = lower.find(".png.tmp")
             && lower.starts_with("img_")
         {
-            let base_png = &lower[..tmp_idx + 4];
-            if !protected.contains(base_png) && fs::remove_file(&path).is_ok() {
-                removed += 1;
+            let rest = &lower[tmp_idx + 8..];
+            if rest.is_empty() || rest.starts_with('.') {
+                let base_png = &lower[..tmp_idx + 4];
+                if !protected.contains(base_png) && fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
             }
         }
     }
@@ -327,10 +331,15 @@ mod tests {
         let hash = compute_image_hash(&img);
         let (full_path, thumb_path) = image_paths_for_hash(&img_dir, &hash);
 
-        // 1. Pre-seed 0-byte full PNG and truncated corrupt thumb PNG (simulating hard kill)
+        // 1. Pre-seed 0-byte full PNG and 45-byte IDAT-less corrupt thumb PNG (simulating hard kill)
         fs::create_dir_all(&img_dir).unwrap();
         fs::write(&full_path, b"").unwrap();
-        fs::write(&thumb_path, PNG_SIGNATURE).unwrap();
+        let mut header_only_png = Vec::new();
+        header_only_png.extend_from_slice(&PNG_SIGNATURE);
+        header_only_png.extend_from_slice(&[0u8; 25]); // fake IHDR length
+        header_only_png.extend_from_slice(&PNG_IEND_CHUNK);
+        assert_eq!(header_only_png.len(), 45);
+        fs::write(&thumb_path, &header_only_png).unwrap();
         assert!(!is_valid_cached_png(&full_path));
         assert!(!is_valid_cached_png(&thumb_path));
 
@@ -377,9 +386,11 @@ mod tests {
         let stale_tmp = img_dir.join(format!("{hash}.png.tmp.99999.0"));
         let protected_tmp = img_dir.join("img_inflight.png.tmp.1234.1");
         let foreign_tmp = img_dir.join("notes.png.tmp.1");
+        let unrelated_suffix = img_dir.join("img_note.png.tmpbackup.txt");
         fs::write(&stale_tmp, b"partial").unwrap();
         fs::write(&protected_tmp, b"in-flight").unwrap();
         fs::write(&foreign_tmp, b"foreign").unwrap();
+        fs::write(&unrelated_suffix, b"keep").unwrap();
 
         let mut protected = HashSet::new();
         protected.insert("img_inflight.png".to_string());
@@ -388,6 +399,10 @@ mod tests {
         assert!(!stale_tmp.exists());
         assert!(protected_tmp.exists(), "protected in-flight temp file must not be removed");
         assert!(foreign_tmp.exists(), "foreign temp file must not be removed");
+        assert!(
+            unrelated_suffix.exists(),
+            "non-.png.tmp.* suffix file must not be removed"
+        );
         assert!(full_path.exists(), "live valid PNG must not be removed");
     }
 }

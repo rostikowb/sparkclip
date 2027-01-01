@@ -108,27 +108,43 @@ fn normalize_rgba_for_ocr(rgba: &mut image::RgbaImage) {
         return;
     }
 
+    let w = rgba.width();
+    let h = rgba.height();
     let mut transparent_weight: f64 = 0.0;
     let mut opaque_weight: f64 = 0.0;
     let mut fg_lum_sum: f64 = 0.0;
     let mut solid_count: u64 = 0;
-    let mut solid_dark: u64 = 0;
-    let mut solid_light: u64 = 0;
+    let mut solid_lum_sum: f64 = 0.0;
+    let mut interior_count: u64 = 0;
+    let mut interior_lum_sum: f64 = 0.0;
+    let mut interior_dark: u64 = 0;
+    let mut interior_light: u64 = 0;
 
-    for px in rgba.pixels() {
-        let [r, g, b, a] = px.0;
-        let af = a as f64;
-        transparent_weight += (255 - a) as f64;
-        if a > 0 {
-            let lum = rgb_luminance(r, g, b);
-            opaque_weight += af;
-            fg_lum_sum += lum * af;
-            if a >= 128 {
-                solid_count += 1;
-                if lum < 96.0 {
-                    solid_dark += 1;
-                } else if lum > 160.0 {
-                    solid_light += 1;
+    for y in 0..h {
+        for x in 0..w {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            let af = a as f64;
+            transparent_weight += (255 - a) as f64;
+            if a > 0 {
+                let lum = rgb_luminance(r, g, b);
+                opaque_weight += af;
+                fg_lum_sum += lum * af;
+                if a >= 240 {
+                    solid_count += 1;
+                    solid_lum_sum += lum;
+                    let is_interior = (x == 0 || rgba.get_pixel(x - 1, y).0[3] >= 240)
+                        && (x + 1 >= w || rgba.get_pixel(x + 1, y).0[3] >= 240)
+                        && (y == 0 || rgba.get_pixel(x, y - 1).0[3] >= 240)
+                        && (y + 1 >= h || rgba.get_pixel(x, y + 1).0[3] >= 240);
+                    if is_interior {
+                        interior_count += 1;
+                        interior_lum_sum += lum;
+                        if lum < 96.0 {
+                            interior_dark += 1;
+                        } else if lum > 160.0 {
+                            interior_light += 1;
+                        }
+                    }
                 }
             }
         }
@@ -142,16 +158,24 @@ fn normalize_rgba_for_ocr(rgba: &mut image::RgbaImage) {
         if transparent_ratio < 0.10 {
             // Mostly opaque screenshot with small transparent border/rounded corners.
             fg_mean_lum < 128.0
-        } else if fg_mean_lum < 128.0 {
-            // Transparent canvas with dark foreground: keep as dark-on-white unless
-            // the opaque region itself is a dark card containing light text.
-            let solid_light_ratio = (solid_light as f64) / (solid_count.max(1) as f64);
-            solid_light_ratio >= 0.005
+        } else if interior_count > 0 {
+            // Evaluate strictly interior opaque pixels (a >= 240 with opaque 4-neighbors)
+            // so semi-transparent drop shadows and 1px exterior outlines/halos never flip
+            // polarity and erase foreground glyphs.
+            let interior_mean_lum = interior_lum_sum / (interior_count as f64);
+            if interior_mean_lum < 128.0 {
+                // Dark interior: keep as dark-on-white unless the opaque dark surface
+                // contains contrasting light interior glyphs (e.g. dark card with white text).
+                (interior_light as f64) / (interior_count as f64) >= 0.005
+            } else {
+                // Light interior: composite on black + invert to dark-on-white unless the
+                // opaque light surface contains contrasting dark interior glyphs (light card).
+                (interior_dark as f64) / (interior_count as f64) < 0.005
+            }
+        } else if solid_count > 0 {
+            (solid_lum_sum / (solid_count as f64)) >= 128.0
         } else {
-            // Transparent canvas with light foreground: composite on black + invert
-            // to dark-on-white unless the opaque region is a light card with dark text.
-            let solid_dark_ratio = (solid_dark as f64) / (solid_count.max(1) as f64);
-            solid_dark_ratio < 0.005
+            fg_mean_lum >= 128.0
         }
     };
 
@@ -1256,7 +1280,70 @@ mod tests {
         assert!(dark_badge.get_pixel(12, 10).0[0] > 210);
         assert!(dark_badge.get_pixel(30, 20).0[0] < 20);
 
-        // 7. Fully transparent PNG does not panic and outputs opaque white
+        // 7. Light badge/card with dark text on transparent canvas -> keeps dark text on white
+        let mut light_badge = RgbaImage::from_pixel(100, 40, Rgba([0, 0, 0, 0]));
+        for y in 5..35 {
+            for x in 10..70 {
+                light_badge.put_pixel(x, y, Rgba([248, 248, 248, 255]));
+            }
+        }
+        for y in 15..25 {
+            for x in 20..50 {
+                light_badge.put_pixel(x, y, Rgba([15, 15, 15, 255]));
+            }
+        }
+        normalize_rgba_for_ocr(&mut light_badge);
+        assert_eq!(light_badge.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert!(light_badge.get_pixel(12, 10).0[0] > 235);
+        assert!(light_badge.get_pixel(30, 20).0[0] < 25);
+
+        // 8. White text on transparent with dark semi-transparent drop shadow AND 1px black outline
+        //    must STILL invert to dark text on white (not erase white text into white!)
+        let mut white_shadowed = RgbaImage::from_pixel(100, 40, Rgba([0, 0, 0, 0]));
+        for y in 12..32 {
+            for x in 12..32 {
+                white_shadowed.put_pixel(x, y, Rgba([0, 0, 0, 170]));
+            }
+        }
+        for y in 9..31 {
+            for x in 9..31 {
+                white_shadowed.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        for y in 10..30 {
+            for x in 10..30 {
+                white_shadowed.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        normalize_rgba_for_ocr(&mut white_shadowed);
+        assert_eq!(white_shadowed.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(
+            white_shadowed.get_pixel(20, 20).0,
+            [0, 0, 0, 255],
+            "white glyph with dark shadow/outline must invert to black"
+        );
+
+        // 9. Dark text on transparent with 1px white outline/halo must STAY dark on white
+        let mut dark_outlined = RgbaImage::from_pixel(100, 40, Rgba([0, 0, 0, 0]));
+        for y in 9..31 {
+            for x in 9..31 {
+                dark_outlined.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        for y in 10..30 {
+            for x in 10..30 {
+                dark_outlined.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        normalize_rgba_for_ocr(&mut dark_outlined);
+        assert_eq!(dark_outlined.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(
+            dark_outlined.get_pixel(20, 20).0,
+            [0, 0, 0, 255],
+            "dark glyph with white halo must remain black"
+        );
+
+        // 10. Fully transparent PNG does not panic and outputs opaque white
         let mut empty_trans = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
         normalize_rgba_for_ocr(&mut empty_trans);
         assert_eq!(empty_trans.get_pixel(8, 8).0, [255, 255, 255, 255]);
@@ -1352,6 +1439,8 @@ mod tests {
         let mut dark_trans = RgbaImage::new(w as u32, h as u32);
         // Case B: White text [255,255,255,alpha] on transparent [0,0,0,0] background
         let mut light_trans = RgbaImage::new(w as u32, h as u32);
+        // Case C: White text with dark semi-transparent drop shadow on transparent background
+        let mut light_shadow_trans = RgbaImage::from_pixel(w as u32, h as u32, Rgba([0, 0, 0, 0]));
         for y in 0..h as u32 {
             for x in 0..w as u32 {
                 let alpha = mask[(y * w as u32 + x) as usize];
@@ -1365,13 +1454,27 @@ mod tests {
                         Rgba([255, 255, 255, alpha])
                     },
                 );
+                if alpha > 0 && x + 2 < w as u32 && y + 2 < h as u32 {
+                    let shadow_a = ((alpha as u32 * 180) / 255) as u8;
+                    light_shadow_trans.put_pixel(x + 2, y + 2, Rgba([0, 0, 0, shadow_a]));
+                }
+            }
+        }
+        for y in 0..h as u32 {
+            for x in 0..w as u32 {
+                let alpha = mask[(y * w as u32 + x) as usize];
+                if alpha > 0 {
+                    light_shadow_trans.put_pixel(x, y, Rgba([255, 255, 255, alpha]));
+                }
             }
         }
 
         let dark_path = dir.path().join("dark_text_transparent.png");
         let light_path = dir.path().join("light_text_transparent.png");
+        let shadow_path = dir.path().join("light_shadow_transparent.png");
         dark_trans.save(&dark_path).unwrap();
         light_trans.save(&light_path).unwrap();
+        light_shadow_trans.save(&shadow_path).unwrap();
 
         let dark_ocr = recognize_image_file(&dark_path)
             .expect("Windows OCR must recognize dark text on transparent PNG")
@@ -1387,6 +1490,14 @@ mod tests {
         assert!(
             light_ocr.contains("transparent") && light_ocr.contains("alpha") && light_ocr.contains("2026"),
             "Unexpected light-on-transparent OCR result: {light_ocr:?}"
+        );
+
+        let shadow_ocr = recognize_image_file(&shadow_path)
+            .expect("Windows OCR must recognize drop-shadowed white text on transparent PNG")
+            .to_ascii_lowercase();
+        assert!(
+            shadow_ocr.contains("transparent") && shadow_ocr.contains("alpha") && shadow_ocr.contains("2026"),
+            "Unexpected drop-shadowed light-on-transparent OCR result: {shadow_ocr:?}"
         );
     }
 }
