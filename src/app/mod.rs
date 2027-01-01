@@ -15,6 +15,8 @@ use crate::config::{resolve_startup_pause_state, Config, PauseState, WindowPosit
 use crate::i18n;
 use crate::storage::db::Database;
 use crate::storage::image_lifecycle::ImageLifecycle;
+use crate::storage::images::cleanup_stale_image_tmp_files;
+use crate::updater::cleanup_stale_update_files;
 use crate::win32::service::{now_unix_secs, set_pause_state};
 use crate::win32::system::{
     is_autostart_enabled, is_running_elevated, is_windows_clipboard_history_disabled,
@@ -28,6 +30,33 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StartupPopupPlan {
+    show_popup: bool,
+    focus_search: bool,
+    start_focus_watcher: bool,
+}
+
+fn plan_startup_popup(
+    start_minimized: bool,
+    open_settings_on_start: bool,
+    hwnd: isize,
+) -> StartupPopupPlan {
+    if start_minimized || hwnd == 0 {
+        StartupPopupPlan {
+            show_popup: false,
+            focus_search: false,
+            start_focus_watcher: false,
+        }
+    } else {
+        StartupPopupPlan {
+            show_popup: true,
+            focus_search: !open_settings_on_start,
+            start_focus_watcher: true,
+        }
+    }
+}
 
 pub fn run_app(
     start_minimized: bool,
@@ -71,6 +100,9 @@ pub fn run_app(
     let policy = RuntimePolicy::from_config(&config, safe_mode);
     let lifecycle = ImageLifecycle::new();
 
+    // Clean up any stale update artifacts left in %TEMP% from a prior completed/aborted update.
+    cleanup_stale_update_files();
+
     // Initial retention prune (atomically gated by RuntimePolicy) + fail-closed orphan PNG cleanup
     if let Ok(d) = db.lock() {
         let ret = policy.retention_snapshot();
@@ -79,6 +111,7 @@ pub fn run_app(
             let _ = d.prune_with_protected(ret.history_limit, ret.retention_days, &protected);
         }
         let _ = d.cleanup_orphaned_images_with_protected(&protected);
+        let _ = cleanup_stale_image_tmp_files(&images_dir, &protected);
     }
 
     // R3-08: Cursor-based background search_norm migration (spawns only if legacy rows exist)
@@ -123,14 +156,16 @@ pub fn run_app(
         if open_settings_on_start {
             app.set_page("settings".into());
         }
-        if !start_minimized && h != 0 {
+        let startup_plan = plan_startup_popup(start_minimized, open_settings_on_start, h);
+        if startup_plan.show_popup {
             position_and_show_popup(h, 440.0, 580.0, WindowPosition::Center, 0);
             let _ = app.show();
             c.popup_visible = true;
-            if open_settings_on_start {
-                c.start_focus_watcher(&app, &ctrl);
-            } else {
+            if startup_plan.focus_search {
                 app.invoke_focus_search();
+            }
+            if startup_plan.start_focus_watcher {
+                c.start_focus_watcher(&app, &ctrl);
             }
         }
     }
@@ -153,4 +188,45 @@ pub fn run_app(
     let res = slint::run_event_loop_until_quit();
     ctrl.borrow().service.shutdown();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_popup_starts_focus_watcher_on_normal_and_settings_launches() {
+        assert_eq!(
+            plan_startup_popup(false, false, 1234),
+            StartupPopupPlan {
+                show_popup: true,
+                focus_search: true,
+                start_focus_watcher: true,
+            }
+        );
+        assert_eq!(
+            plan_startup_popup(false, true, 1234),
+            StartupPopupPlan {
+                show_popup: true,
+                focus_search: false,
+                start_focus_watcher: true,
+            }
+        );
+        assert_eq!(
+            plan_startup_popup(true, false, 1234),
+            StartupPopupPlan {
+                show_popup: false,
+                focus_search: false,
+                start_focus_watcher: false,
+            }
+        );
+        assert_eq!(
+            plan_startup_popup(false, false, 0),
+            StartupPopupPlan {
+                show_popup: false,
+                focus_search: false,
+                start_focus_watcher: false,
+            }
+        );
+    }
 }

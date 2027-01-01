@@ -1,7 +1,17 @@
-use image::{DynamicImage, ImageBuffer, Rgba, RgbaImage};
+use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba, RgbaImage};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
+use std::io::{BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_PNG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+const PNG_IEND_CHUNK: [u8; 12] = [
+    0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+];
 
 #[derive(Debug, Clone)]
 pub struct SavedImage {
@@ -150,6 +160,102 @@ pub fn image_paths_for_hash(images_dir: &Path, hash_hex: &str) -> (PathBuf, Path
     )
 }
 
+/// Fast structural validation verifying a cached PNG is non-empty, starts with the PNG
+/// signature, terminates with a valid IEND chunk, and has readable non-zero IHDR dimensions.
+fn is_valid_cached_png(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 45 {
+        return false;
+    }
+    let mut sig = [0u8; 8];
+    if f.read_exact(&mut sig).is_err() || sig != PNG_SIGNATURE {
+        return false;
+    }
+    if f.seek(SeekFrom::End(-12)).is_err() {
+        return false;
+    }
+    let mut iend = [0u8; 12];
+    if f.read_exact(&mut iend).is_err() || iend != PNG_IEND_CHUNK {
+        return false;
+    }
+    image::image_dimensions(path).is_ok_and(|(w, h)| w > 0 && h > 0)
+}
+
+/// Atomically writes a PNG to `target` via a unique sibling temp file + `sync_all` + `rename`.
+/// Cleans up the temp file on any encoding, sync, or rename error.
+fn write_png_atomic<F>(target: &Path, encode: F) -> std::io::Result<()>
+where
+    F: FnOnce(&mut BufWriter<fs::File>) -> image::ImageResult<()>,
+{
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image.png");
+    let seq = TMP_PNG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut writer = BufWriter::new(file);
+        encode(&mut writer).map_err(std::io::Error::other)?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+/// Removes stale crash-orphaned `img_*.png.tmp*` files in `images_dir` whose base `.png`
+/// filename is not currently protected by an active worker.
+pub fn cleanup_stale_image_tmp_files(images_dir: &Path, protected: &HashSet<String>) -> usize {
+    let Ok(entries) = fs::read_dir(images_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if let Some(tmp_idx) = lower.find(".png.tmp")
+            && lower.starts_with("img_")
+        {
+            let base_png = &lower[..tmp_idx + 4];
+            if !protected.contains(base_png) && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 pub fn save_rgba_image_with_hash(
     img: &RgbaImage,
     images_dir: &Path,
@@ -158,14 +264,14 @@ pub fn save_rgba_image_with_hash(
     fs::create_dir_all(images_dir)?;
     let (full_path, thumb_path) = image_paths_for_hash(images_dir, &hash_hex);
 
-    if !full_path.exists() {
-        img.save(&full_path).map_err(std::io::Error::other)?;
+    if !is_valid_cached_png(&full_path) {
+        write_png_atomic(&full_path, |w| img.write_to(w, ImageFormat::Png))?;
     }
 
-    if !thumb_path.exists() {
+    if !is_valid_cached_png(&thumb_path) {
         let dyn_img = DynamicImage::ImageRgba8(img.clone());
         let thumb = dyn_img.thumbnail(200, 120);
-        thumb.save(&thumb_path).map_err(std::io::Error::other)?;
+        write_png_atomic(&thumb_path, |w| thumb.write_to(w, ImageFormat::Png))?;
     }
 
     let byte_size = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
@@ -207,5 +313,81 @@ mod tests {
         assert_eq!(decoded.dimensions(), (4, 3));
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 10, 20, 255]);
         assert_eq!(decoded.get_pixel(3, 2).0, [5, 128, 240, 255]);
+    }
+
+    #[test]
+    fn saves_pngs_atomically_heals_corrupt_cache_and_cleans_failed_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_dir = dir.path().join("images");
+
+        let mut img = RgbaImage::new(32, 24);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = Rgba([(x * 7) as u8, (y * 9) as u8, 180, 255]);
+        }
+        let hash = compute_image_hash(&img);
+        let (full_path, thumb_path) = image_paths_for_hash(&img_dir, &hash);
+
+        // 1. Pre-seed 0-byte full PNG and truncated corrupt thumb PNG (simulating hard kill)
+        fs::create_dir_all(&img_dir).unwrap();
+        fs::write(&full_path, b"").unwrap();
+        fs::write(&thumb_path, PNG_SIGNATURE).unwrap();
+        assert!(!is_valid_cached_png(&full_path));
+        assert!(!is_valid_cached_png(&thumb_path));
+
+        // 2. Re-saving atomically heals both files and leaves zero `.tmp` leftovers
+        let saved = save_rgba_image_with_hash(&img, &img_dir, hash.clone()).unwrap();
+        assert_eq!(saved.full_path, full_path);
+        assert_eq!(saved.thumb_path, thumb_path);
+        assert!(saved.byte_size > 45);
+        assert!(is_valid_cached_png(&full_path));
+        assert!(is_valid_cached_png(&thumb_path));
+        let decoded_full = image::open(&full_path).unwrap().to_rgba8();
+        assert_eq!(decoded_full.dimensions(), (32, 24));
+        assert_eq!(decoded_full.get_pixel(5, 6).0, img.get_pixel(5, 6).0);
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&img_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "no .tmp files should remain after save");
+
+        // 3. Failed atomic encode removes its temp file and preserves existing target intact
+        let existing_bytes = fs::read(&full_path).unwrap();
+        let fail_res = write_png_atomic(&full_path, |_| {
+            Err(image::ImageError::IoError(std::io::Error::other("injected encode error")))
+        });
+        assert!(fail_res.is_err());
+        assert_eq!(
+            fs::read(&full_path).unwrap(),
+            existing_bytes,
+            "existing valid PNG must remain intact when atomic write fails"
+        );
+        let leftover_after_err: Vec<_> = fs::read_dir(&img_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(
+            leftover_after_err.is_empty(),
+            "failed write_png_atomic must delete its temp file"
+        );
+
+        // 4. Stale `.tmp` cleanup deletes unprotected `img_*.png.tmp*` but preserves protected & foreign files
+        let stale_tmp = img_dir.join(format!("{hash}.png.tmp.99999.0"));
+        let protected_tmp = img_dir.join("img_inflight.png.tmp.1234.1");
+        let foreign_tmp = img_dir.join("notes.png.tmp.1");
+        fs::write(&stale_tmp, b"partial").unwrap();
+        fs::write(&protected_tmp, b"in-flight").unwrap();
+        fs::write(&foreign_tmp, b"foreign").unwrap();
+
+        let mut protected = HashSet::new();
+        protected.insert("img_inflight.png".to_string());
+        let removed = cleanup_stale_image_tmp_files(&img_dir, &protected);
+        assert_eq!(removed, 1);
+        assert!(!stale_tmp.exists());
+        assert!(protected_tmp.exists(), "protected in-flight temp file must not be removed");
+        assert!(foreign_tmp.exists(), "foreign temp file must not be removed");
+        assert!(full_path.exists(), "live valid PNG must not be removed");
     }
 }

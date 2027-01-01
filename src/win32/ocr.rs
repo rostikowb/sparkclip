@@ -72,20 +72,26 @@ pub fn recognize_image_file_with_options(
     }
 }
 
-/// Automatically normalizes dark-mode screenshots (inverts to dark text on white)
-/// and upscales smaller UI screenshots 2x so Windows OCR reads crisp glyphs.
-fn preprocess_for_ocr(png_path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
-    let dyn_img = image::open(png_path).map_err(|e| format!("open image: {e}"))?;
-    let mut rgba = dyn_img.to_rgba8();
+fn rgb_luminance(r: u8, g: u8, b: u8) -> f64 {
+    0.299 * (r as f64) + 0.587 * (g as f64) + 0.114 * (b as f64)
+}
 
+/// Normalizes alpha transparency and dark-mode contrast so Windows OCR always receives
+/// opaque dark glyphs on a light background.
+fn normalize_rgba_for_ocr(rgba: &mut image::RgbaImage) {
     let pixel_count = (rgba.width() as u64) * (rgba.height() as u64);
-    if pixel_count > 0 {
+    if pixel_count == 0 {
+        return;
+    }
+
+    let has_transparency = rgba.pixels().any(|px| px.0[3] < 255);
+    if !has_transparency {
         let mut lum_sum: f64 = 0.0;
         let step = ((pixel_count / 4096).max(1)) as usize;
         let mut sampled = 0u64;
         for px in rgba.pixels().step_by(step) {
             let [r, g, b, _] = px.0;
-            lum_sum += 0.299 * (r as f64) + 0.587 * (g as f64) + 0.114 * (b as f64);
+            lum_sum += rgb_luminance(r, g, b);
             sampled += 1;
         }
         let mean_lum = if sampled > 0 {
@@ -93,14 +99,91 @@ fn preprocess_for_ocr(png_path: &Path, max_dim: u32) -> Result<Vec<u8>, String> 
         } else {
             255.0
         };
-
         if mean_lum < 128.0 {
             for px in rgba.pixels_mut() {
                 let [r, g, b, _] = px.0;
                 *px = Rgba([255 - r, 255 - g, 255 - b, 255]);
             }
         }
+        return;
     }
+
+    let mut transparent_weight: f64 = 0.0;
+    let mut opaque_weight: f64 = 0.0;
+    let mut fg_lum_sum: f64 = 0.0;
+    let mut solid_count: u64 = 0;
+    let mut solid_dark: u64 = 0;
+    let mut solid_light: u64 = 0;
+
+    for px in rgba.pixels() {
+        let [r, g, b, a] = px.0;
+        let af = a as f64;
+        transparent_weight += (255 - a) as f64;
+        if a > 0 {
+            let lum = rgb_luminance(r, g, b);
+            opaque_weight += af;
+            fg_lum_sum += lum * af;
+            if a >= 128 {
+                solid_count += 1;
+                if lum < 96.0 {
+                    solid_dark += 1;
+                } else if lum > 160.0 {
+                    solid_light += 1;
+                }
+            }
+        }
+    }
+
+    let invert_foreground = if opaque_weight == 0.0 {
+        false
+    } else {
+        let transparent_ratio = transparent_weight / ((pixel_count as f64) * 255.0);
+        let fg_mean_lum = fg_lum_sum / opaque_weight;
+        if transparent_ratio < 0.10 {
+            // Mostly opaque screenshot with small transparent border/rounded corners.
+            fg_mean_lum < 128.0
+        } else if fg_mean_lum < 128.0 {
+            // Transparent canvas with dark foreground: keep as dark-on-white unless
+            // the opaque region itself is a dark card containing light text.
+            let solid_light_ratio = (solid_light as f64) / (solid_count.max(1) as f64);
+            solid_light_ratio >= 0.005
+        } else {
+            // Transparent canvas with light foreground: composite on black + invert
+            // to dark-on-white unless the opaque region is a light card with dark text.
+            let solid_dark_ratio = (solid_dark as f64) / (solid_count.max(1) as f64);
+            solid_dark_ratio < 0.005
+        }
+    };
+
+    if invert_foreground {
+        for px in rgba.pixels_mut() {
+            let [r, g, b, a] = px.0;
+            let alpha = a as u32;
+            let r_out = 255 - ((r as u32 * alpha + 127) / 255) as u8;
+            let g_out = 255 - ((g as u32 * alpha + 127) / 255) as u8;
+            let b_out = 255 - ((b as u32 * alpha + 127) / 255) as u8;
+            *px = Rgba([r_out, g_out, b_out, 255]);
+        }
+    } else {
+        for px in rgba.pixels_mut() {
+            let [r, g, b, a] = px.0;
+            let alpha = a as u32;
+            let inv_alpha = 255 - alpha;
+            let r_out = ((r as u32 * alpha + 255 * inv_alpha + 127) / 255) as u8;
+            let g_out = ((g as u32 * alpha + 255 * inv_alpha + 127) / 255) as u8;
+            let b_out = ((b as u32 * alpha + 255 * inv_alpha + 127) / 255) as u8;
+            *px = Rgba([r_out, g_out, b_out, 255]);
+        }
+    }
+}
+
+/// Automatically normalizes transparent PNGs and dark-mode screenshots (to dark text on white)
+/// and upscales smaller UI screenshots 2x so Windows OCR reads crisp glyphs.
+fn preprocess_for_ocr(png_path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
+    let dyn_img = image::open(png_path).map_err(|e| format!("open image: {e}"))?;
+    let mut rgba = dyn_img.to_rgba8();
+
+    normalize_rgba_for_ocr(&mut rgba);
 
     if rgba.width() > max_dim || rgba.height() > max_dim {
         let scale = (max_dim as f64 / rgba.width() as f64)
@@ -1059,5 +1142,251 @@ mod tests {
                 "Unexpected manual OCR result: {manual_text:?}"
             );
         }
+    }
+
+    #[test]
+    fn preprocess_for_ocr_handles_transparent_dark_light_and_opaque_images() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Dark text [0,0,0,255] + anti-aliased edge on transparent [0,0,0,0] background
+        let mut dark_on_trans = RgbaImage::from_pixel(100, 40, Rgba([0, 0, 0, 0]));
+        for y in 10..30 {
+            for x in 10..30 {
+                dark_on_trans.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        dark_on_trans.put_pixel(9, 15, Rgba([0, 0, 0, 128]));
+        let p1 = dir.path().join("dark_on_trans.png");
+        dark_on_trans.save(&p1).unwrap();
+        let out1 = image::load_from_memory(&preprocess_for_ocr(&p1, 2600).unwrap())
+            .unwrap()
+            .to_rgba8();
+        // Background becomes opaque white; dark glyph interior stays dark (not erased to white!)
+        assert_eq!(out1.get_pixel(2, 2).0, [255, 255, 255, 255]);
+        let glyph1 = out1.get_pixel(40, 40).0;
+        assert!(
+            glyph1[0] < 30 && glyph1[1] < 30 && glyph1[2] < 30 && glyph1[3] == 255,
+            "dark text on transparent PNG must remain dark after preprocessing, got {glyph1:?}"
+        );
+
+        // 2. White text [255,255,255,255] on transparent [0,0,0,0] background
+        let mut light_on_trans = RgbaImage::from_pixel(100, 40, Rgba([0, 0, 0, 0]));
+        for y in 10..30 {
+            for x in 10..30 {
+                light_on_trans.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        let p2 = dir.path().join("light_on_trans.png");
+        light_on_trans.save(&p2).unwrap();
+        let out2 = image::load_from_memory(&preprocess_for_ocr(&p2, 2600).unwrap())
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(out2.get_pixel(2, 2).0, [255, 255, 255, 255]);
+        let glyph2 = out2.get_pixel(40, 40).0;
+        assert!(
+            glyph2[0] < 30 && glyph2[1] < 30 && glyph2[2] < 30 && glyph2[3] == 255,
+            "white text on transparent PNG must invert to dark text on white, got {glyph2:?}"
+        );
+
+        // 3. Opaque dark-mode screenshot (dark bg + light text) -> inverted to dark on light
+        let mut dark_opaque = RgbaImage::from_pixel(100, 40, Rgba([24, 24, 28, 255]));
+        for y in 10..30 {
+            for x in 10..30 {
+                dark_opaque.put_pixel(x, y, Rgba([245, 245, 245, 255]));
+            }
+        }
+        let p3 = dir.path().join("dark_opaque.png");
+        dark_opaque.save(&p3).unwrap();
+        let out3 = image::load_from_memory(&preprocess_for_ocr(&p3, 2600).unwrap())
+            .unwrap()
+            .to_rgba8();
+        let bg3 = out3.get_pixel(2, 2).0;
+        let glyph3 = out3.get_pixel(40, 40).0;
+        assert!(bg3[0] > 210 && bg3[1] > 210 && bg3[2] > 210);
+        assert!(glyph3[0] < 30 && glyph3[1] < 30 && glyph3[2] < 30);
+
+        // 4. Opaque light-mode screenshot (light bg + dark text) -> preserved as dark on light
+        let mut light_opaque = RgbaImage::from_pixel(100, 40, Rgba([250, 250, 250, 255]));
+        for y in 10..30 {
+            for x in 10..30 {
+                light_opaque.put_pixel(x, y, Rgba([15, 15, 15, 255]));
+            }
+        }
+        let p4 = dir.path().join("light_opaque.png");
+        light_opaque.save(&p4).unwrap();
+        let out4 = image::load_from_memory(&preprocess_for_ocr(&p4, 2600).unwrap())
+            .unwrap()
+            .to_rgba8();
+        let bg4 = out4.get_pixel(2, 2).0;
+        let glyph4 = out4.get_pixel(40, 40).0;
+        assert!(bg4[0] > 230 && bg4[1] > 230 && bg4[2] > 230);
+        assert!(glyph4[0] < 30 && glyph4[1] < 30 && glyph4[2] < 30);
+
+        // 5. Rounded-corner dark-mode window (small transparent corners, opaque dark window + light text)
+        let mut rounded_dark = RgbaImage::from_pixel(100, 40, Rgba([25, 28, 34, 255]));
+        for y in 0..4 {
+            for x in 0..4 {
+                rounded_dark.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            }
+        }
+        for y in 12..28 {
+            for x in 20..40 {
+                rounded_dark.put_pixel(x, y, Rgba([245, 245, 245, 255]));
+            }
+        }
+        normalize_rgba_for_ocr(&mut rounded_dark);
+        assert_eq!(rounded_dark.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert!(rounded_dark.get_pixel(80, 20).0[0] > 210);
+        assert!(rounded_dark.get_pixel(30, 20).0[0] < 20);
+
+        // 6. Dark badge with white text on a large transparent canvas
+        let mut dark_badge = RgbaImage::from_pixel(100, 40, Rgba([0, 0, 0, 0]));
+        for y in 5..35 {
+            for x in 10..70 {
+                dark_badge.put_pixel(x, y, Rgba([20, 20, 25, 255]));
+            }
+        }
+        for y in 15..25 {
+            for x in 20..50 {
+                dark_badge.put_pixel(x, y, Rgba([250, 250, 250, 255]));
+            }
+        }
+        normalize_rgba_for_ocr(&mut dark_badge);
+        assert_eq!(dark_badge.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert!(dark_badge.get_pixel(12, 10).0[0] > 210);
+        assert!(dark_badge.get_pixel(30, 20).0[0] < 20);
+
+        // 7. Fully transparent PNG does not panic and outputs opaque white
+        let mut empty_trans = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        normalize_rgba_for_ocr(&mut empty_trans);
+        assert_eq!(empty_trans.get_pixel(8, 8).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn recognizes_dark_and_light_text_on_transparent_pngs_offline() {
+        let w = 520i32;
+        let h = 120i32;
+        let dir = tempfile::tempdir().unwrap();
+
+        // Render crisp black text on white via GDI, then convert white bg into transparent alpha
+        let mut mask = vec![0u8; (w * h) as usize];
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let hbmp = CreateCompatibleBitmap(hdc, w, h);
+            let old_bmp = SelectObject(hdc, hbmp.into());
+
+            let white = windows::Win32::Graphics::Gdi::CreateSolidBrush(
+                windows::Win32::Foundation::COLORREF(0x00FFFFFF),
+            );
+            let rect = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            windows::Win32::Graphics::Gdi::FillRect(hdc, &rect, white);
+            let _ = DeleteObject(white.into());
+
+            let font_name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+            let hfont = CreateFontW(
+                36,
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                FONT_CHARSET(0),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(4),
+                0,
+                windows::core::PCWSTR(font_name.as_ptr()),
+            );
+            let old_font = SelectObject(hdc, hfont.into());
+            SetBkColor(hdc, windows::Win32::Foundation::COLORREF(0x00FFFFFF));
+            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00000000));
+
+            let txt: Vec<u16> = "Transparent Alpha OCR 2026".encode_utf16().collect();
+            let _ = windows::Win32::Graphics::Gdi::TextOutW(hdc, 24, 38, &txt);
+            let _ = BitBlt(hdc, 0, 0, w, h, Some(hdc), 0, 0, SRCCOPY);
+
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut raw = vec![0u8; (w * h * 4) as usize];
+            GetDIBits(
+                hdc,
+                hbmp,
+                0,
+                h as u32,
+                Some(raw.as_mut_ptr() as *mut _),
+                &mut bi,
+                DIB_RGB_COLORS,
+            );
+            for y in 0..h as u32 {
+                for x in 0..w as u32 {
+                    let i = ((y * w as u32 + x) * 4) as usize;
+                    let gray = raw[i + 2];
+                    mask[(y * w as u32 + x) as usize] = 255 - gray;
+                }
+            }
+            SelectObject(hdc, old_font);
+            SelectObject(hdc, old_bmp);
+            let _ = DeleteObject(hfont.into());
+            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteDC(hdc);
+        }
+
+        // Case A: Dark text [0,0,0,alpha] on transparent [0,0,0,0] background
+        let mut dark_trans = RgbaImage::new(w as u32, h as u32);
+        // Case B: White text [255,255,255,alpha] on transparent [0,0,0,0] background
+        let mut light_trans = RgbaImage::new(w as u32, h as u32);
+        for y in 0..h as u32 {
+            for x in 0..w as u32 {
+                let alpha = mask[(y * w as u32 + x) as usize];
+                dark_trans.put_pixel(x, y, Rgba([0, 0, 0, alpha]));
+                light_trans.put_pixel(
+                    x,
+                    y,
+                    if alpha == 0 {
+                        Rgba([0, 0, 0, 0])
+                    } else {
+                        Rgba([255, 255, 255, alpha])
+                    },
+                );
+            }
+        }
+
+        let dark_path = dir.path().join("dark_text_transparent.png");
+        let light_path = dir.path().join("light_text_transparent.png");
+        dark_trans.save(&dark_path).unwrap();
+        light_trans.save(&light_path).unwrap();
+
+        let dark_ocr = recognize_image_file(&dark_path)
+            .expect("Windows OCR must recognize dark text on transparent PNG")
+            .to_ascii_lowercase();
+        assert!(
+            dark_ocr.contains("transparent") && dark_ocr.contains("alpha") && dark_ocr.contains("2026"),
+            "Unexpected dark-on-transparent OCR result: {dark_ocr:?}"
+        );
+
+        let light_ocr = recognize_image_file(&light_path)
+            .expect("Windows OCR must recognize white text on transparent PNG")
+            .to_ascii_lowercase();
+        assert!(
+            light_ocr.contains("transparent") && light_ocr.contains("alpha") && light_ocr.contains("2026"),
+            "Unexpected light-on-transparent OCR result: {light_ocr:?}"
+        );
     }
 }

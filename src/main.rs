@@ -24,6 +24,25 @@ use std::time::Duration;
 
 slint::include_modules!();
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElevatedTaskInstallOutcome {
+    Exit(i32),
+    RelaunchWithSettings,
+}
+
+fn decide_elevated_task_install_outcome(
+    install_ok: bool,
+    relaunch: bool,
+) -> ElevatedTaskInstallOutcome {
+    if !install_ok {
+        ElevatedTaskInstallOutcome::Exit(1)
+    } else if !relaunch {
+        ElevatedTaskInstallOutcome::Exit(0)
+    } else {
+        ElevatedTaskInstallOutcome::RelaunchWithSettings
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     diagnostics::install_panic_hook();
 
@@ -51,11 +70,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 let _ = cfg.save_explicit();
             }
         }
-        if !relaunch_arg {
-            std::process::exit(if ok { 0 } else { 1 });
+        match decide_elevated_task_install_outcome(ok, relaunch_arg) {
+            ElevatedTaskInstallOutcome::Exit(code) => std::process::exit(code),
+            ElevatedTaskInstallOutcome::RelaunchWithSettings => {
+                let _ = request_existing_instance_quit();
+                open_settings_on_start = true;
+            }
         }
-        let _ = request_existing_instance_quit();
-        open_settings_on_start = true;
     } else if remove_elevated_arg {
         let ok = remove_elevated_task().is_ok();
         if ok {
@@ -93,4 +114,29 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     app::run_app(start_minimized, open_settings_on_start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_elevated_task_install_always_exits_without_quitting_existing_instance() {
+        assert_eq!(
+            decide_elevated_task_install_outcome(false, false),
+            ElevatedTaskInstallOutcome::Exit(1)
+        );
+        assert_eq!(
+            decide_elevated_task_install_outcome(false, true),
+            ElevatedTaskInstallOutcome::Exit(1)
+        );
+        assert_eq!(
+            decide_elevated_task_install_outcome(true, false),
+            ElevatedTaskInstallOutcome::Exit(0)
+        );
+        assert_eq!(
+            decide_elevated_task_install_outcome(true, true),
+            ElevatedTaskInstallOutcome::RelaunchWithSettings
+        );
+    }
 }

@@ -5,10 +5,12 @@ use crate::app::workers::{
 use crate::config::{AccentMode, Config, MaterialMode, PauseState, ThemeMode, WindowPosition};
 use crate::diagnostics;
 use crate::i18n::Language;
-use crate::storage::classifier::ClipKind;
+use crate::storage::classifier::{safe_web_url_for_open, ClipKind};
 use crate::storage::db::{clamp_custom_title_draft, count_custom_title_chars, Database};
 use crate::transform::TransformKind;
-use crate::updater::{download_and_launch_update, fetch_latest_release};
+use crate::updater::{
+    cleanup_stale_update_files, download_and_launch_update, fetch_latest_release,
+};
 use crate::win32::clipboard::{current_clipboard_seq, write_text};
 use crate::win32::ocr::recognize_image_file_with_options;
 use crate::win32::save_dialog::save_png_dialog;
@@ -1211,11 +1213,11 @@ fn register_preview_editor_and_tools_callbacks(
                         .and_then(|s| c.load_full_record(s.id))
                 };
                 rec.filter(|r| r.kind == ClipKind::Url)
-                    .map(|r| r.text_content)
+                    .and_then(|r| safe_web_url_for_open(&r.text_content).map(str::to_string))
             };
             if let Some(url) = url_opt {
                 ctrl.borrow_mut().hide_popup_window(&app);
-                open_shell_path(url.trim());
+                open_shell_path(&url);
             }
         });
     }
@@ -1301,10 +1303,10 @@ fn register_context_menu_callbacks(
                 .borrow()
                 .load_full_record(id)
                 .filter(|r| r.kind == ClipKind::Url)
-                .map(|r| r.text_content);
+                .and_then(|r| safe_web_url_for_open(&r.text_content).map(str::to_string));
             if let Some(url) = url_opt {
                 ctrl.borrow_mut().hide_popup_window(&app);
-                open_shell_path(url.trim());
+                open_shell_path(&url);
             }
         } else if act == "copy" {
             let mut c = ctrl.borrow_mut();
@@ -1834,6 +1836,8 @@ fn register_updater_and_diagnostics_callbacks(
         let ctrl_u = Rc::clone(ctrl);
         let do_check = spawn_update_check.clone();
         startup_update_timer.start(TimerMode::SingleShot, Duration::from_secs(15), move || {
+            // Re-run temp cleanup after 15s in case sparkclip-updater.exe was still exiting at launch.
+            cleanup_stale_update_files();
             let should = {
                 let c = ctrl_u.borrow();
                 let now = Database::now_secs();
@@ -1912,8 +1916,10 @@ fn register_updater_and_diagnostics_callbacks(
     {
         let ctrl = Rc::clone(ctrl);
         app.on_open_release_page(move || {
-            if let Some(ref rel) = ctrl.borrow().latest_release {
-                open_shell_path(&rel.html_url);
+            if let Some(ref rel) = ctrl.borrow().latest_release
+                && let Some(url) = safe_web_url_for_open(&rel.html_url)
+            {
+                open_shell_path(url);
             }
         });
     }

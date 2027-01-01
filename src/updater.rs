@@ -1,5 +1,6 @@
+use crate::config::Config;
 use crate::i18n::{self, Language};
-use crate::win32::system::to_wide;
+use crate::win32::system::{show_fatal_error_dialog, to_wide};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::ffi::c_void;
@@ -7,14 +8,16 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSendRequest, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_INTERNET_SCHEME, WINHTTP_INTERNET_SCHEME_HTTP, WINHTTP_INTERNET_SCHEME_HTTPS,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
@@ -217,13 +220,19 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
 
     let tmp_dir = std::env::temp_dir();
     let downloaded_path = tmp_dir.join(format!("sparkclip-update-{}-{asset_name}", info.tag));
-    {
-        let mut f = fs::File::create(&downloaded_path).map_err(save_error)?;
-        f.write_all(&binary_bytes).map_err(save_error)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&downloaded_path)?;
+        f.write_all(&binary_bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&downloaded_path);
+        return Err(save_error(err));
     }
 
     if use_msi {
-        Command::new("msiexec.exe")
+        if let Err(err) = Command::new("msiexec.exe")
             .args([
                 "/i",
                 &downloaded_path.to_string_lossy(),
@@ -231,18 +240,34 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
                 "/norestart",
             ])
             .spawn()
-            .map_err(launch_error)?;
+        {
+            let _ = fs::remove_file(&downloaded_path);
+            return Err(launch_error(err));
+        }
     } else if use_installer {
-        Command::new(&downloaded_path)
+        if let Err(err) = Command::new(&downloaded_path)
             .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
             .spawn()
-            .map_err(launch_error)?;
+        {
+            let _ = fs::remove_file(&downloaded_path);
+            return Err(launch_error(err));
+        }
     } else {
-        let current_exe = std::env::current_exe().map_err(launch_error)?;
+        let current_exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(err) => {
+                let _ = fs::remove_file(&downloaded_path);
+                return Err(launch_error(err));
+            }
+        };
         let helper_exe = tmp_dir.join("sparkclip-updater.exe");
-        fs::copy(&current_exe, &helper_exe).map_err(save_error)?;
+        if let Err(err) = fs::copy(&current_exe, &helper_exe) {
+            let _ = fs::remove_file(&downloaded_path);
+            let _ = fs::remove_file(&helper_exe);
+            return Err(save_error(err));
+        }
         let pid = std::process::id().to_string();
-        Command::new(&helper_exe)
+        if let Err(err) = Command::new(&helper_exe)
             .args([
                 "--apply-update",
                 &current_exe.to_string_lossy(),
@@ -250,10 +275,144 @@ pub fn download_and_launch_update(info: &ReleaseInfo, lang: Language) -> Result<
                 &pid,
             ])
             .spawn()
-            .map_err(launch_error)?;
+        {
+            let _ = fs::remove_file(&downloaded_path);
+            let _ = fs::remove_file(&helper_exe);
+            return Err(launch_error(err));
+        }
     }
 
     Ok(())
+}
+
+/// Removes stale update installers (`sparkclip-update-*`) and portable helper copies
+/// (`sparkclip-updater.exe`) left in `%TEMP%` after completed or aborted updates.
+/// Never deletes directories, symlinks, foreign files, or the currently running executable.
+pub fn cleanup_stale_update_files() {
+    let current_exe = std::env::current_exe().ok();
+    let _ = cleanup_stale_update_files_in(&std::env::temp_dir(), current_exe.as_deref());
+}
+
+fn is_stale_update_temp_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "sparkclip-updater.exe" || lower.starts_with("sparkclip-update-")
+}
+
+fn cleanup_stale_update_files_in(dir: &Path, current_exe: Option<&Path>) -> usize {
+    let current_norm = current_exe.map(|p| {
+        p.canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    });
+    let mut removed = 0usize;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_stale_update_temp_name(name) {
+            continue;
+        }
+        if let Some(ref cur) = current_norm {
+            let cand = path
+                .canonicalize()
+                .unwrap_or_else(|_| path.clone())
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if cand == *cur {
+                continue;
+            }
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn apply_portable_update_with<FSpawn, FErr>(
+    target: &Path,
+    source: &Path,
+    max_retries: usize,
+    retry_delay: Duration,
+    mut spawn_target: FSpawn,
+    mut on_error: FErr,
+) -> i32
+where
+    FSpawn: FnMut(&Path) -> Result<(), String>,
+    FErr: FnMut(&str),
+{
+    let backup = PathBuf::from(format!("{}.bak", target.display()));
+    let _ = fs::remove_file(&backup);
+
+    if !source.is_file() {
+        if target.is_file() {
+            let _ = spawn_target(target);
+        }
+        on_error("Downloaded update file is missing");
+        return 1;
+    }
+
+    // Retry briefly in case antivirus holds the newly closed exe
+    let mut swapped = false;
+    let mut last_error = String::from("Could not replace executable");
+    let attempts = max_retries.max(1);
+    for attempt in 0..attempts {
+        match fs::rename(target, &backup) {
+            Ok(()) => match fs::copy(source, target) {
+                Ok(_) => {
+                    swapped = true;
+                    break;
+                }
+                Err(err) => {
+                    last_error = format!("copy update failed: {err}");
+                    let _ = fs::rename(&backup, target);
+                }
+            },
+            Err(err) => {
+                last_error = format!("rename target failed: {err}");
+            }
+        }
+        if attempt + 1 < attempts && !retry_delay.is_zero() {
+            std::thread::sleep(retry_delay);
+        }
+    }
+
+    let _ = fs::remove_file(source);
+
+    if !swapped {
+        if target.is_file() {
+            let _ = spawn_target(target);
+        }
+        on_error(&last_error);
+        return 1;
+    }
+
+    match spawn_target(target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            0
+        }
+        Err(err) => {
+            // Roll back to previous working executable if the new binary fails to start
+            let _ = fs::remove_file(target);
+            if fs::rename(&backup, target).is_ok() {
+                let _ = spawn_target(target);
+            }
+            on_error(&err);
+            1
+        }
+    }
 }
 
 /// Runs in the temporary helper process when launched with `--apply-update <target> <source> <pid>`.
@@ -277,44 +436,73 @@ pub fn handle_cli_apply_update() -> Option<i32> {
             }
         }
     } else {
-        std::thread::sleep(std::time::Duration::from_millis(800));
+        std::thread::sleep(Duration::from_millis(800));
     }
 
-    let backup = PathBuf::from(format!("{}.bak", target.display()));
-    let _ = fs::remove_file(&backup);
+    let code = apply_portable_update_with(
+        target,
+        source,
+        10,
+        Duration::from_millis(200),
+        |exe| {
+            Command::new(exe)
+                .arg("--minimized")
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+        |err| {
+            let text = Config::load_checked().config.lang.text();
+            let msg = i18n::format(text.update_save_failed, &[("error", &err)]);
+            show_fatal_error_dialog("SparkClip", &msg);
+        },
+    );
+    Some(code)
+}
 
-    // Retry briefly in case antivirus holds the newly closed exe
-    let mut swapped = false;
-    for _ in 0..10 {
-        if fs::rename(target, &backup).is_ok() {
-            if fs::copy(source, target).is_ok() {
-                swapped = true;
-                break;
-            } else {
-                let _ = fs::rename(&backup, target);
+struct WinHttpHandle(*mut c_void);
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
     }
+}
 
-    if !swapped {
-        return Some(1);
+fn resolve_scheme_and_port(
+    scheme: WINHTTP_INTERNET_SCHEME,
+    port: u16,
+) -> Result<(u16, WINHTTP_OPEN_REQUEST_FLAGS), String> {
+    let is_https = if scheme == WINHTTP_INTERNET_SCHEME_HTTPS {
+        true
+    } else if scheme == WINHTTP_INTERNET_SCHEME_HTTP {
+        false
+    } else {
+        return Err(format!("Unsupported URL scheme ({})", scheme.0));
+    };
+    let resolved_port = if port != 0 {
+        port
+    } else if is_https {
+        443
+    } else {
+        80
+    };
+    let flags = if is_https {
+        WINHTTP_FLAG_SECURE
+    } else {
+        WINHTTP_OPEN_REQUEST_FLAGS(0)
+    };
+    Ok((resolved_port, flags))
+}
+
+fn validate_http_status(status_code: u32) -> Result<(), String> {
+    if !(200..300).contains(&status_code) {
+        return Err(format!("HTTP {status_code}"));
     }
-    let _ = fs::remove_file(source);
-    match Command::new(target).arg("--minimized").spawn() {
-        Ok(_) => {
-            let _ = fs::remove_file(&backup);
-            Some(0)
-        }
-        Err(_) => {
-            // Roll back to previous working executable if the new binary fails to start
-            let _ = fs::remove_file(target);
-            if fs::rename(&backup, target).is_ok() {
-                let _ = Command::new(target).arg("--minimized").spawn();
-            }
-            Some(1)
-        }
-    }
+    Ok(())
 }
 
 fn winhttp_get_bytes(url: &str, max_bytes: usize, is_api: bool) -> Result<Vec<u8>, String> {
@@ -334,6 +522,8 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize, is_api: bool) -> Result<Vec<u8
         WinHttpCrackUrl(&wide_url[..wide_url.len() - 1], 0, &mut comps)
             .map_err(|e| format!("crack url: {e}"))?;
 
+        let (port, flags) = resolve_scheme_and_port(comps.nScheme, comps.nPort)?;
+
         let host = String::from_utf16_lossy(&host_buf[..comps.dwHostNameLength as usize]);
         let path = String::from_utf16_lossy(&path_buf[..comps.dwUrlPathLength as usize]);
         let wide_host = to_wide(&host);
@@ -350,21 +540,16 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize, is_api: bool) -> Result<Vec<u8
         if session.is_null() {
             return Err("WinHttpOpen failed".into());
         }
+        let session = WinHttpHandle(session);
 
-        let port = if comps.nPort != 0 { comps.nPort } else { 443 };
-        let conn = WinHttpConnect(session, PCWSTR(wide_host.as_ptr()), port, 0);
+        let conn = WinHttpConnect(session.0, PCWSTR(wide_host.as_ptr()), port, 0);
         if conn.is_null() {
-            let _ = WinHttpCloseHandle(session);
             return Err("WinHttpConnect failed".into());
         }
+        let conn = WinHttpHandle(conn);
 
-        let flags = if port == 443 {
-            WINHTTP_FLAG_SECURE
-        } else {
-            WINHTTP_OPEN_REQUEST_FLAGS(0)
-        };
         let req = WinHttpOpenRequest(
-            conn,
+            conn.0,
             w!("GET"),
             PCWSTR(wide_path.as_ptr()),
             PCWSTR::null(),
@@ -373,10 +558,9 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize, is_api: bool) -> Result<Vec<u8
             flags,
         );
         if req.is_null() {
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
             return Err("WinHttpOpenRequest failed".into());
         }
+        let req = WinHttpHandle(req);
 
         let headers = if is_api {
             to_wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n")
@@ -385,7 +569,7 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize, is_api: bool) -> Result<Vec<u8
         };
 
         let sent = WinHttpSendRequest(
-            req,
+            req.0,
             Some(&headers[..headers.len() - 1]),
             None,
             0,
@@ -394,56 +578,74 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize, is_api: bool) -> Result<Vec<u8
         )
         .is_ok();
 
-        if !sent || WinHttpReceiveResponse(req, std::ptr::null_mut()).is_err() {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
+        if !sent || WinHttpReceiveResponse(req.0, std::ptr::null_mut()).is_err() {
             return Err("HTTP request failed (offline or blocked)".into());
         }
 
         let mut status_code: u32 = 0;
         let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
-        let _ = WinHttpQueryHeaders(
-            req,
+        WinHttpQueryHeaders(
+            req.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some(&mut status_code as *mut u32 as *mut c_void),
             &mut status_len,
             std::ptr::null_mut(),
-        );
-        if status_code >= 400 {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-            return Err(format!("HTTP {status_code}"));
+        )
+        .map_err(|e| format!("WinHttpQueryHeaders failed: {e}"))?;
+        validate_http_status(status_code)?;
+
+        let mut content_length: u64 = 0;
+        let mut content_length_size: u32 = std::mem::size_of::<u64>() as u32;
+        let expected_len = WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
+            PCWSTR::null(),
+            Some(&mut content_length as *mut u64 as *mut c_void),
+            &mut content_length_size,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .map(|()| content_length);
+        if let Some(expected) = expected_len
+            && expected > max_bytes as u64
+        {
+            return Err("Response exceeded maximum allowed size".into());
         }
 
         let mut out = Vec::new();
         loop {
             let mut avail: u32 = 0;
-            if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
+            WinHttpQueryDataAvailable(req.0, &mut avail)
+                .map_err(|e| format!("HTTP read failed: {e}"))?;
+            if avail == 0 {
                 break;
             }
-            if out.len() + avail as usize > max_bytes {
-                let _ = WinHttpCloseHandle(req);
-                let _ = WinHttpCloseHandle(conn);
-                let _ = WinHttpCloseHandle(session);
+            if out.len().saturating_add(avail as usize) > max_bytes {
                 return Err("Response exceeded maximum allowed size".into());
             }
             let chunk_len = (avail as usize).min(65536);
             let mut buf = vec![0u8; chunk_len];
             let mut read: u32 = 0;
-            if WinHttpReadData(req, buf.as_mut_ptr() as *mut c_void, chunk_len as u32, &mut read).is_err()
-                || read == 0
-            {
+            WinHttpReadData(
+                req.0,
+                buf.as_mut_ptr() as *mut c_void,
+                chunk_len as u32,
+                &mut read,
+            )
+            .map_err(|e| format!("HTTP read failed: {e}"))?;
+            if read == 0 {
                 break;
             }
             out.extend_from_slice(&buf[..read as usize]);
         }
 
-        let _ = WinHttpCloseHandle(req);
-        let _ = WinHttpCloseHandle(conn);
-        let _ = WinHttpCloseHandle(session);
+        if let Some(expected) = expected_len
+            && (out.len() as u64) < expected
+        {
+            return Err("HTTP read failed: truncated response".into());
+        }
+
         Ok(out)
     }
 }
@@ -486,5 +688,253 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  SparkClip-Setu
     fn cleans_markdown_changelog() {
         let raw = "### Highlights\n- **Added** `Win+V` OCR\n\n- Fixed bug";
         assert_eq!(clean_changelog(raw), "Highlights\n- Added Win+V OCR\n\n- Fixed bug");
+    }
+
+    #[test]
+    fn selects_tls_by_scheme_not_port_and_validates_http_status() {
+        // HTTPS on custom port 8443 MUST set WINHTTP_FLAG_SECURE
+        assert_eq!(
+            resolve_scheme_and_port(WINHTTP_INTERNET_SCHEME_HTTPS, 8443).unwrap(),
+            (8443, WINHTTP_FLAG_SECURE)
+        );
+        // HTTPS with port 0 defaults to 443 + secure
+        assert_eq!(
+            resolve_scheme_and_port(WINHTTP_INTERNET_SCHEME_HTTPS, 0).unwrap(),
+            (443, WINHTTP_FLAG_SECURE)
+        );
+        // HTTP even on port 443 MUST NOT set WINHTTP_FLAG_SECURE
+        assert_eq!(
+            resolve_scheme_and_port(WINHTTP_INTERNET_SCHEME_HTTP, 443).unwrap(),
+            (443, WINHTTP_OPEN_REQUEST_FLAGS(0))
+        );
+        // HTTP with port 0 defaults to 80 + non-secure
+        assert_eq!(
+            resolve_scheme_and_port(WINHTTP_INTERNET_SCHEME_HTTP, 0).unwrap(),
+            (80, WINHTTP_OPEN_REQUEST_FLAGS(0))
+        );
+        // Unknown scheme rejected
+        assert!(resolve_scheme_and_port(WINHTTP_INTERNET_SCHEME(99), 80).is_err());
+
+        // Only 2xx statuses are accepted
+        assert!(validate_http_status(200).is_ok());
+        assert!(validate_http_status(206).is_ok());
+        assert!(validate_http_status(299).is_ok());
+        for bad in [0, 100, 199, 301, 302, 304, 400, 404, 500, 503] {
+            assert!(
+                validate_http_status(bad).is_err(),
+                "status {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn cleans_only_stale_sparkclip_update_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let msi = dir.path().join("sparkclip-update-v0.2.0-SparkClip-v0.2.0-x64.msi");
+        let setup = dir.path().join("SPARKCLIP-UPDATE-v0.2.0-Setup.exe");
+        let helper = dir.path().join("sparkclip-updater.exe");
+        let unrelated = dir.path().join("other-app-update.tmp");
+        let subdir = dir.path().join("sparkclip-update-dir");
+
+        fs::write(&msi, b"msi").unwrap();
+        fs::write(&setup, b"setup").unwrap();
+        fs::write(&helper, b"helper").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+        fs::create_dir(&subdir).unwrap();
+
+        // When current_exe points to helper, helper is NOT deleted while running
+        let removed_while_helper = cleanup_stale_update_files_in(dir.path(), Some(&helper));
+        assert_eq!(removed_while_helper, 2);
+        assert!(!msi.exists());
+        assert!(!setup.exists());
+        assert!(helper.exists(), "running helper exe must be preserved");
+        assert!(unrelated.exists(), "unrelated temp file must be preserved");
+        assert!(subdir.exists(), "directories must never be deleted");
+
+        // On normal startup (current_exe is elsewhere), stale helper IS deleted
+        let other_exe = dir.path().join("sparkclip.exe");
+        let removed_on_startup = cleanup_stale_update_files_in(dir.path(), Some(&other_exe));
+        assert_eq!(removed_on_startup, 1);
+        assert!(!helper.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn portable_update_handles_success_swap_failure_and_launch_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Happy path: swaps target, removes source and .bak, launches new binary, no error
+        let target1 = dir.path().join("app1.exe");
+        let source1 = dir.path().join("sparkclip-update-v0.2.1-sparkclip.exe");
+        fs::write(&target1, b"old-v1").unwrap();
+        fs::write(&source1, b"new-v2").unwrap();
+        let mut launched1 = Vec::new();
+        let mut errors1 = Vec::new();
+        let code1 = apply_portable_update_with(
+            &target1,
+            &source1,
+            3,
+            Duration::ZERO,
+            |p| {
+                launched1.push(p.to_path_buf());
+                Ok(())
+            },
+            |e| errors1.push(e.to_string()),
+        );
+        assert_eq!(code1, 0);
+        assert_eq!(fs::read(&target1).unwrap(), b"new-v2");
+        assert!(!source1.exists());
+        assert!(!PathBuf::from(format!("{}.bak", target1.display())).exists());
+        assert_eq!(launched1, vec![target1.clone()]);
+        assert!(errors1.is_empty());
+
+        // 2. Swap failure (target locked/missing or source missing): preserves existing target,
+        //    cleans source, relaunches existing binary, and surfaces error
+        let target2 = dir.path().join("app2.exe");
+        let missing_source = dir.path().join("sparkclip-update-missing.exe");
+        fs::write(&target2, b"old-v1").unwrap();
+        let mut launched2 = Vec::new();
+        let mut errors2 = Vec::new();
+        let code2 = apply_portable_update_with(
+            &target2,
+            &missing_source,
+            2,
+            Duration::ZERO,
+            |p| {
+                launched2.push(p.to_path_buf());
+                Ok(())
+            },
+            |e| errors2.push(e.to_string()),
+        );
+        assert_eq!(code2, 1);
+        assert_eq!(fs::read(&target2).unwrap(), b"old-v1");
+        assert_eq!(launched2, vec![target2.clone()]);
+        assert!(!errors2.is_empty());
+
+        // 3. Rename failure (e.g. target path is a missing file while source exists):
+        //    source is cleaned up and error is surfaced
+        let missing_target = dir.path().join("nonexistent.exe");
+        let source3 = dir.path().join("sparkclip-update-v0.2.1.exe");
+        fs::write(&source3, b"new-v2").unwrap();
+        let mut errors3 = Vec::new();
+        let code3 = apply_portable_update_with(
+            &missing_target,
+            &source3,
+            2,
+            Duration::ZERO,
+            |_| Ok(()),
+            |e| errors3.push(e.to_string()),
+        );
+        assert_eq!(code3, 1);
+        assert!(!source3.exists(), "source temp file must be removed even on rename failure");
+        assert!(!errors3.is_empty());
+
+        // 4. New binary fails to start -> rolls back to previous binary, relaunches old, surfaces error
+        let target4 = dir.path().join("app4.exe");
+        let source4 = dir.path().join("sparkclip-update-bad.exe");
+        fs::write(&target4, b"old-working").unwrap();
+        fs::write(&source4, b"broken-new").unwrap();
+        let mut spawn_calls = 0usize;
+        let mut errors4 = Vec::new();
+        let code4 = apply_portable_update_with(
+            &target4,
+            &source4,
+            2,
+            Duration::ZERO,
+            |p| {
+                spawn_calls += 1;
+                if spawn_calls == 1 {
+                    assert_eq!(fs::read(p).unwrap(), b"broken-new");
+                    Err("Access is denied".into())
+                } else {
+                    assert_eq!(fs::read(p).unwrap(), b"old-working");
+                    Ok(())
+                }
+            },
+            |e| errors4.push(e.to_string()),
+        );
+        assert_eq!(code4, 1);
+        assert_eq!(spawn_calls, 2);
+        assert_eq!(fs::read(&target4).unwrap(), b"old-working");
+        assert!(!source4.exists());
+        assert!(!PathBuf::from(format!("{}.bak", target4.display())).exists());
+        assert!(!errors4.is_empty());
+    }
+
+    #[test]
+    fn winhttp_get_bytes_handles_200_and_rejects_non_2xx_and_truncated_stream() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("GET /ok ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world",
+                    );
+                } else if first_line.contains("GET /not-modified ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
+                    );
+                } else if first_line.contains("GET /oversized ") {
+                    let body = vec![b'x'; 256];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&body);
+                } else if first_line.contains("GET /truncated-chunked ") {
+                    // Send incomplete chunked body then drop socket abruptly
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n100\r\npartial",
+                    );
+                    let _ = stream.flush();
+                } else if first_line.contains("GET /truncated-len ") {
+                    // Send fewer bytes than declared Content-Length then close cleanly
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\npartial",
+                    );
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let ok_bytes = winhttp_get_bytes(&format!("{base}/ok"), 1024, false).unwrap();
+        assert_eq!(ok_bytes, b"hello world");
+
+        let err_304 = winhttp_get_bytes(&format!("{base}/not-modified"), 1024, false).unwrap_err();
+        assert!(err_304.contains("304"), "expected HTTP 304 error, got: {err_304}");
+
+        let err_big = winhttp_get_bytes(&format!("{base}/oversized"), 64, false).unwrap_err();
+        assert!(
+            err_big.contains("maximum allowed size"),
+            "expected size limit error, got: {err_big}"
+        );
+
+        let err_trunc =
+            winhttp_get_bytes(&format!("{base}/truncated-chunked"), 1024, false).unwrap_err();
+        assert!(
+            err_trunc.contains("HTTP read failed"),
+            "expected chunked truncated read error, got: {err_trunc}"
+        );
+
+        let err_trunc_len =
+            winhttp_get_bytes(&format!("{base}/truncated-len"), 1024, false).unwrap_err();
+        assert!(
+            err_trunc_len.contains("HTTP read failed"),
+            "expected Content-Length truncated read error, got: {err_trunc_len}"
+        );
+
+        server.join().unwrap();
     }
 }

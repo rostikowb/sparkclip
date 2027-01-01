@@ -1027,6 +1027,7 @@ impl Database {
                 }
             }
         }
+        removed += crate::storage::images::cleanup_stale_image_tmp_files(&self.images_dir, protected);
         Ok(removed)
     }
 
@@ -1402,6 +1403,40 @@ mod tests {
         assert!(!orphan.exists());
         assert!(full.exists());
         assert!(foreign.exists(), "Foreign PNG must never be deleted");
+    }
+
+    #[test]
+    fn orphan_cleanup_removes_unprotected_stale_png_tmp_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_dir = dir.path().join("img");
+        let db = Database::open(&dir.path().join("h.db"), &img_dir).unwrap();
+
+        let full = img_dir.join("img_live1.png");
+        let thumb = img_dir.join("img_live1_thumb.png");
+        fs::write(&full, b"live-png").unwrap();
+        fs::write(&thumb, b"live-thumb").unwrap();
+        db.insert_image("img_live1", &full, &thumb, 10, 10, 8, "App")
+            .unwrap();
+
+        let stale_tmp = img_dir.join("img_live1.png.tmp.9999.0");
+        let protected_tmp = img_dir.join("img_busy2.png.tmp.8888.1");
+        let foreign_tmp = img_dir.join("other.png.tmp.1");
+        fs::write(&stale_tmp, b"partial").unwrap();
+        fs::write(&protected_tmp, b"in-flight").unwrap();
+        fs::write(&foreign_tmp, b"foreign").unwrap();
+
+        let mut protected = HashSet::new();
+        protected.insert("img_busy2.png".to_string());
+
+        let removed = db
+            .cleanup_orphaned_images_with_protected(&protected)
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!stale_tmp.exists());
+        assert!(protected_tmp.exists());
+        assert!(foreign_tmp.exists());
+        assert!(full.exists());
+        assert!(thumb.exists());
     }
 
     #[test]

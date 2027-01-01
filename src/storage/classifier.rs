@@ -75,18 +75,17 @@ pub fn classify_text(text: &str) -> Classification {
 
 pub fn split_url(url: &str) -> (String, String) {
     let trimmed = url.trim();
-    let without_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
+    let without_scheme = crate::qr::strip_ascii_prefix_ignore_case(trimmed, "https://")
+        .or_else(|| crate::qr::strip_ascii_prefix_ignore_case(trimmed, "http://"))
         .unwrap_or(trimmed);
-    match without_scheme.find('/') {
+    match without_scheme.find(['/', '?', '#']) {
         Some(idx) => {
             let host = &without_scheme[..idx];
-            let path = &without_scheme[idx..];
-            if path == "/" {
+            let suffix = &without_scheme[idx..];
+            if suffix == "/" {
                 (host.to_string(), String::new())
             } else {
-                (host.to_string(), path.to_string())
+                (host.to_string(), suffix.to_string())
             }
         }
         None => (without_scheme.to_string(), String::new()),
@@ -94,15 +93,13 @@ pub fn split_url(url: &str) -> (String, String) {
 }
 
 pub fn is_single_url(s: &str) -> bool {
-    if s.is_empty() || s.len() > 2048 || s.contains('\n') || s.contains('\r') || s.contains(' ') {
-        return false;
-    }
-    let rest = match s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
-        Some(r) => r,
-        None => return false,
-    };
-    let host = rest.split('/').next().unwrap_or("");
-    !host.is_empty() && (host.contains('.') || host.starts_with("localhost"))
+    crate::qr::is_safe_web_url(s)
+}
+
+/// Trims `raw` and returns it ONLY if it passes strict `qr::is_safe_web_url` validation.
+pub fn safe_web_url_for_open(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    crate::qr::is_safe_web_url(trimmed).then_some(trimmed)
 }
 
 pub fn parse_css_color(s: &str) -> Option<(u8, u8, u8, u8)> {
@@ -325,6 +322,87 @@ mod tests {
             split_url("https://github.com/slint-ui/slint"),
             ("github.com".to_string(), "/slint-ui/slint".to_string())
         );
+
+        // Case-insensitive HTTP/HTTPS schemes
+        assert_eq!(classify_text("HTTPS://example.com").kind, ClipKind::Url);
+        assert_eq!(classify_text("HtTp://localhost:3000/api").kind, ClipKind::Url);
+        assert_eq!(
+            split_url("HTTPS://Example.COM/docs"),
+            ("Example.COM".to_string(), "/docs".to_string())
+        );
+
+        // Query '?' and fragment '#' terminate the host in split_url
+        assert_eq!(
+            split_url("https://example.com?a=b"),
+            ("example.com".to_string(), "?a=b".to_string())
+        );
+        assert_eq!(
+            split_url("https://example.com#section"),
+            ("example.com".to_string(), "#section".to_string())
+        );
+        assert_eq!(
+            split_url("https://example.com/?a=b"),
+            ("example.com".to_string(), "/?a=b".to_string())
+        );
+        assert_eq!(
+            split_url("https://example.com/"),
+            ("example.com".to_string(), String::new())
+        );
+        assert_eq!(
+            split_url("HTTPS://example.com:8443?k=1#top"),
+            ("example.com:8443".to_string(), "?k=1#top".to_string())
+        );
+        assert_eq!(
+            split_url("http://[::1]:8080#frag"),
+            ("[::1]:8080".to_string(), "#frag".to_string())
+        );
+
+        // Safe URL helper trims outer whitespace and validates strictly
+        assert_eq!(
+            safe_web_url_for_open("  HTTPS://example.com?a=b  "),
+            Some("HTTPS://example.com?a=b")
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_urls_in_classification_and_open_url_validation() {
+        let oversized = format!("https://example.com/{}", "a".repeat(5000));
+        for unsafe_url in [
+            "https://google.com@evil.com",
+            "https://user:pass@example.com/login",
+            "https://example.com/\ttab",
+            "https://example.com/\x07ctrl",
+            "https://example.com/\u{202E}moc.elgoog",
+            "https://example.com/\u{2066}spoof",
+            r#"https://example.com/"--gpu-launcher=calc"#,
+            r"https://example.com\evil",
+            "https://example.com/<script>",
+            "https://example.com/a|b",
+            "https://example.com/a^b",
+            "https://example.com/{x}",
+            "https://example.com/`id`",
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32/calc.exe",
+            "ms-msdt:/id PCWDiagnostic",
+            "https://example.com:0/bad",
+            "https://example.com:99999/bad",
+            oversized.as_str(),
+        ] {
+            assert!(
+                !is_single_url(unsafe_url),
+                "is_single_url MUST reject: {unsafe_url:?}"
+            );
+            assert_ne!(
+                classify_text(unsafe_url).kind,
+                ClipKind::Url,
+                "classify_text MUST NOT classify as Url: {unsafe_url:?}"
+            );
+            assert_eq!(
+                safe_web_url_for_open(unsafe_url),
+                None,
+                "safe_web_url_for_open MUST reject: {unsafe_url:?}"
+            );
+        }
     }
 
     #[test]
